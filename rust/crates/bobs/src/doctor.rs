@@ -1,0 +1,52 @@
+//! Checks that everything works, and says what to do if it doesn't.
+
+use bobs_models::OpenAiServer;
+use bobs_proto::{Card, CardKind};
+use bobs_sandbox::selftest;
+use bobs_store::{Paths, read_json};
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+
+/// Prints what it finds. True if all is well.
+pub fn run(paths: &Paths) -> Result<bool, String> {
+    let mut good = true;
+    // Not in our data folder: folders above a project exist in the sandbox, as empty ones, which would look like a leak.
+    let top = std::env::temp_dir().join(format!("bobs-selftest-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&top).map_err(|e| format!("{}: {e}", top.display()))?;
+    let checks = selftest(&top, &[&paths.config, &paths.data, &paths.run]);
+    let _ = fs::remove_dir_all(&top);
+    match checks {
+        Err(e) => {
+            good = false;
+            println!("sandbox: can't start: {e}");
+        }
+        Ok(checks) => {
+            let wrong: Vec<_> = checks.iter().filter(|c| !c.ok()).collect();
+            good &= wrong.is_empty();
+            println!("sandbox: {} of {} checks passed", checks.len() - wrong.len(), checks.len());
+            for c in wrong {
+                println!("  {} it to: {}", if c.allowed { "should allow but doesn't let" } else { "MUST NOT allow but lets" }, c.what);
+            }
+        }
+    }
+    let cards: Vec<Card> = read_json(&paths.cards()).map_err(|e| e.to_string())?.unwrap_or_default();
+    if cards.is_empty() {
+        println!("cards: none yet; add one with `bobs card add`");
+    }
+    for card in cards {
+        let CardKind::ModelServer(server) = &card.kind;
+        let state = match OpenAiServer::models(&server.url) {
+            Err(e) => Err(e.to_string()),
+            Ok(models) => match models.iter().find(|(name, _)| *name == server.model) {
+                None => Err(format!("the server doesn't have {}", server.model)),
+                Some((_, Some(real))) if *real < server.context => {
+                    Err(format!("the card says {} tokens of context, but the server only has {real}", server.context))
+                }
+                Some(_) => Ok(()),
+            },
+        };
+        good &= state.is_ok();
+        println!("{}: {}", card.name, state.err().unwrap_or_else(|| "ok".into()));
+    }
+    Ok(good)
+}

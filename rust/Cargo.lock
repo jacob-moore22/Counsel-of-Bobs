@@ -41,7 +41,6 @@ dependencies = [
  "bobs-models",
  "bobs-proto",
  "bobs-sandbox",
- "libc",
 ]
 
 [[package]]
@@ -108,7 +107,6 @@ name = "bobs-sandbox"
 version = "0.1.0"
 dependencies = [
  "bobs-proto",
- "libc",
 ]
 
 [[package]]

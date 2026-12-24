@@ -13,26 +13,10 @@ const MAY_USE: &[(&str, &[&str])] = &[
     ("bobs-memory", &["bobs-proto", "bobs-store"]),
     ("bobs-sandbox", &["bobs-proto", "libc"]),
     ("bobs-models", &["bobs-proto", "bobs-http"]),
-    (
-        "bobs-agents",
-        &["bobs-proto", "bobs-models", "bobs-sandbox", "libc"],
-    ),
-    (
-        "bobs-engine",
-        &[
-            "bobs-proto",
-            "bobs-store",
-            "bobs-memory",
-            "bobs-models",
-            "bobs-sandbox",
-            "bobs-agents",
-        ],
-    ),
+    ("bobs-agents", &["bobs-proto", "bobs-models", "bobs-sandbox", "libc"]),
+    ("bobs-engine", &["bobs-proto", "bobs-store", "bobs-memory", "bobs-models", "bobs-sandbox", "bobs-agents"]),
     ("bobs-ledger", &["bobs-proto", "ed25519-dalek", "sha2"]),
-    (
-        "bobs-net",
-        &["bobs-proto", "bobs-http", "bobs-models", "bobs-ledger"],
-    ),
+    ("bobs-net", &["bobs-proto", "bobs-http", "bobs-models", "bobs-ledger"]),
     ("bobs-tui", &["bobs-proto", "libc"]),
 ];
 

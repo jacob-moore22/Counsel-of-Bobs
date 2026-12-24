@@ -1,5 +1,20 @@
 //! The `bobs` program: command line, daemon wiring and `doctor`.
 
-fn main() {
-    println!("bobs {}", env!("CARGO_PKG_VERSION"));
+mod client;
+mod commands;
+mod daemon;
+mod doctor;
+mod show;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match commands::run(&arguments) {
+        Ok(code) => code,
+        Err(why) => {
+            eprintln!("bobs: {}", bobs_proto::printable(&why));
+            ExitCode::FAILURE
+        }
+    }
 }

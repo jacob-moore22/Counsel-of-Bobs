@@ -1,0 +1,253 @@
+//! The agent for a model that's just a server: the model asks for a tool, it runs here in the sandbox, the output goes
+//! back, until the model sends its report.
+//!
+//! It doesn't matter where the model runs. The tools always work on this computer, in this project.
+
+use crate::tools::{Tools, list};
+use crate::{End, Host, history};
+use bobs_models::{Answer, Ask, Error, Message, Model, Piece, Role};
+use bobs_proto::json::Value;
+use bobs_proto::{EndState, Stop, What};
+use bobs_sandbox::Sandbox;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+const NUDGE: &str =
+    "(That reads like a plan, not a finished report. Do it now with tool calls. If it really is finished, send the report again.)";
+const EMPTY: &str = "(Your last reply was empty. Carry on: start with a tool call, or answer.)";
+const TOO_LONG: &str = "(Your answer was cut off at the length limit. Carry on in smaller pieces, and write long text to files.)";
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    pub context: u64,
+    pub max_tokens: u64,
+    pub vision: bool,
+    pub command_time: Duration,
+    pub run_time: Duration,
+    pub max_moves: u32,
+    /// How long to wait before asking a busy or broken server again.
+    pub retry: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            context: 32_768,
+            max_tokens: 8_000,
+            vision: false,
+            command_time: Duration::from_secs(600),
+            run_time: Duration::from_secs(120 * 60),
+            max_moves: 250,
+            retry: Duration::from_secs(4),
+        }
+    }
+}
+
+pub struct NativeLoop<'a> {
+    pub name: &'a str,
+    pub model: &'a dyn Model,
+    pub sandbox: &'a Sandbox,
+    pub settings: Settings,
+}
+
+impl NativeLoop<'_> {
+    fn instructions(&self) -> String {
+        format!(
+            "You are {}, an agent working on a project on your owner's computer. {}\n\n\
+             Answer questions directly. When there's work to do, do all of it with your tools, without stopping to ask, and check your own work \
+             before you finish. Each command must finish within {} seconds. Keep printed output short, because all of it stays in your context. \
+             When everything is done, reply WITHOUT a tool call, once, with a short report of what you did and what's still open.\n\
+             If you truly can't go on without an answer, reply without a tool call, starting with BLOCKED: and say exactly what you need.\n\
+             Never invent facts, results or sources. Say what you didn't check. \
+             Don't send anything to other people, publish anything or spend money.",
+            self.name,
+            self.sandbox.describe(),
+            self.settings.command_time.as_secs(),
+        )
+    }
+
+    /// Work on `ask` until it's done. `conversation` is what [`Host::save`] last got, or empty.
+    pub fn run(&self, mut conversation: Vec<Message>, ask: &str, host: &dyn Host, stop: &Stop) -> End {
+        history::resume(&mut conversation, self.instructions());
+        conversation.push(Message::user(ask));
+        host.save(&conversation);
+        let end = self.work(&mut conversation, host, stop);
+        history::drop_images(&mut conversation);
+        host.save(&conversation);
+        end
+    }
+
+    fn work(&self, talk: &mut Vec<Message>, host: &dyn Host, stop: &Stop) -> End {
+        let set = &self.settings;
+        let tools = Tools { sandbox: self.sandbox, stop, vision: set.vision, time: set.command_time };
+        let (list, end) = (list(set.vision), Instant::now() + set.run_time);
+        // The tools' descriptions and the answer need room too.
+        let tools_size = list.to_string().len() / 3;
+        let most = (set.context.saturating_sub(set.max_tokens) as usize).saturating_sub(tools_size);
+        let mut gauge = Gauge { known: history::size(talk), real: 1, guess: 1 };
+        let mut halved = 0;
+        let (mut empty, mut cut, mut nudged) = (0, 0, false);
+        let mut repeats: HashMap<String, u32> = HashMap::new();
+        for number in 1.. {
+            for text in host.messages() {
+                talk.push(Message::user(text));
+            }
+            host.save(talk);
+            if stop.is_stopped() {
+                return End::new(EndState::Stopped, "stopped");
+            }
+            if number > set.max_moves {
+                return End::new(EndState::Error, format!("still not finished after {} moves", set.max_moves));
+            }
+            if Instant::now() >= end {
+                return End::new(EndState::Error, format!("stopped at the time limit of {} minutes", set.run_time.as_secs() / 60));
+            }
+            if gauge.tokens(history::size(talk)) > most {
+                history::shrink(talk, gauge.size(most * 3 / 4)); // well below the line, so this happens rarely
+                gauge.known = history::size(talk);
+                if gauge.tokens(gauge.known) > most {
+                    return End::new(EndState::Error, format!("this needs more context than the model has ({} tokens)", set.context));
+                }
+            }
+            let guess = history::size(talk);
+            let answer = match self.ask(talk, &list, host, stop) {
+                Ok(answer) => answer,
+                Err(Error::Stopped) => return End::new(EndState::Stopped, "stopped"),
+                Err(Error::Refused(why)) if halved < 2 && says_too_long(&why) => {
+                    halved += 1;
+                    history::shrink(talk, guess / 2);
+                    if history::size(talk) >= guess {
+                        return End::new(EndState::Error, Error::Refused(why).to_string());
+                    }
+                    gauge.known = history::size(talk);
+                    host.event(What::Note { text: "The conversation got too long for the model, so the oldest part was dropped.".into() });
+                    continue;
+                }
+                Err(e) => return End::new(EndState::Error, e.to_string()),
+            };
+            gauge.learn(guess, (answer.prompt_tokens as usize).saturating_sub(tools_size));
+            history::drop_images(talk);
+            let text = visible(&answer.text);
+            if answer.calls.is_empty() {
+                if text.is_empty() {
+                    empty += 1;
+                    if empty > 4 {
+                        return End::new(EndState::Error, "the model keeps sending empty answers");
+                    }
+                    talk.push(Message::user(if answer.cut { TOO_LONG } else { EMPTY }));
+                    continue;
+                }
+                talk.push(Message::assistant(answer.text.as_str(), Vec::new()));
+                if answer.cut {
+                    cut += 1;
+                    if cut > 6 {
+                        return End::new(EndState::Error, "the model's answers keep hitting the length limit (max_tokens on the card)");
+                    }
+                    talk.push(Message::user(TOO_LONG));
+                    continue;
+                }
+                if text.to_uppercase().trim_start_matches(['*', '#', ' ']).starts_with("BLOCKED") {
+                    return End::new(EndState::Blocked, text);
+                }
+                if text.ends_with(':') && !nudged {
+                    nudged = true;
+                    talk.push(Message::user(NUDGE));
+                    continue;
+                }
+                let more = host.messages(); // the last chance for something that came in during this answer
+                if more.is_empty() {
+                    return End::new(EndState::Done, text);
+                }
+                talk.extend(more.into_iter().map(Message::user));
+                continue;
+            }
+            empty = 0;
+            talk.push(Message::assistant(answer.text, answer.calls.clone()));
+            host.save(talk); // before anything runs, so a restart knows what was going on
+            let mut images = Vec::new();
+            for (i, call) in answer.calls.iter().enumerate() {
+                if stop.is_stopped() {
+                    return End::new(EndState::Stopped, "stopped"); // calls without an output are filled in when it goes on
+                }
+                let mut done = tools.call(&format!("{number}.{}", i + 1), call, &|what| host.event(what));
+                let times = repeats.entry(format!("{} {}", call.function.name, call.function.arguments)).or_default();
+                *times += 1;
+                if *times >= 4 {
+                    done.text +=
+                        &format!("\n[You've done exactly this {times} times. Try something different, or finish with what you have.]");
+                }
+                talk.push(Message::tool(&call.id, done.text));
+                images.extend(done.image);
+            }
+            // After all the outputs, because servers want those right behind the calls.
+            talk.extend(images.iter().map(|data| Message::image("The image you asked for:", data)));
+        }
+        unreachable!("the limit on moves ends the loop")
+    }
+
+    /// One answer. Asks again a few times when the server is busy or the answer broke off.
+    fn ask(&self, messages: &[Message], tools: &Value, host: &dyn Host, stop: &Stop) -> Result<Answer, Error> {
+        debug_assert_eq!(messages[0].role, Role::System);
+        let ask = Ask { messages, tools, max_tokens: self.settings.max_tokens };
+        let mut tries = 0;
+        loop {
+            let start = Instant::now();
+            let answer = self.model.answer(&ask, stop, &mut |piece| {
+                host.event(match piece {
+                    Piece::Text(text) => What::Text { text: text.into() },
+                    Piece::Thinking(text) => What::Thinking { text: text.into() },
+                });
+            });
+            tries += 1;
+            match answer {
+                Ok(answer) => {
+                    let millis = start.elapsed().as_millis() as u64;
+                    host.event(What::Usage { prompt: answer.prompt_tokens, completion: answer.completion_tokens, millis });
+                    return Ok(answer);
+                }
+                Err(e @ (Error::Busy(_) | Error::Off(_) | Error::CutOff(_))) if tries < 3 => {
+                    host.event(What::Note { text: format!("{e}. Asking again.") });
+                    if stop.wait(self.settings.retry) {
+                        return Err(Error::Stopped);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Turns our guesses of a conversation's size into tokens. They're too low for text like long numbers, so this learns
+/// from the count the server sends with every answer.
+struct Gauge {
+    /// The size, as we guess it, that `real` and `guess` are about.
+    known: usize,
+    real: usize,
+    guess: usize,
+}
+
+impl Gauge {
+    fn learn(&mut self, guess: usize, real: usize) {
+        self.known = guess;
+        (self.real, self.guess) = if real > guess { (real, guess.max(1)) } else { (1, 1) };
+    }
+
+    /// What was added since the last count is taken at its worst, one token for every byte.
+    fn tokens(&self, size: usize) -> usize {
+        size.min(self.known) * self.real / self.guess + size.saturating_sub(self.known) * 3
+    }
+
+    fn size(&self, tokens: usize) -> usize {
+        tokens * self.guess / self.real
+    }
+}
+
+fn says_too_long(why: &str) -> bool {
+    let why = why.to_lowercase();
+    why.contains("context") || why.contains("too long") || why.contains("maximum") && why.contains("token")
+}
+
+/// The answer without thinking that some models put in the text itself.
+fn visible(text: &str) -> String {
+    text.rsplit_once("</think>").map_or(text, |(_, after)| after).trim().to_string()
+}
