@@ -4,18 +4,25 @@
 //! status are all views of that stream. Clients talk to the daemon with one [`Request`] per connection, as a line of
 //! JSON, and read [`Reply`] lines back.
 
+mod roles;
 mod stop;
 mod text;
 
+pub use roles::{Role, Seat};
 pub use serde;
 pub use serde_json as json;
 pub use stop::{Hook, Stop};
 pub use text::printable;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// Goes up when a client and a daemon can no longer understand each other.
-pub const PROTOCOL: u32 = 1;
+/// Goes up when a client and a daemon can no longer understand each other. `Status` with its `protocol`, `build` and
+/// `running`, and `Shutdown`, have to stay as they are, because that's how a new version replaces an old one.
+pub const PROTOCOL: u32 = 4;
+
+/// The chat with all cards of a project at once. No card can have this name.
+pub const EVERYONE: &str = "everyone";
 
 /// 1-32 lowercase letters, digits, `-` or `_`, starting with a letter. Safe as a file name.
 pub fn valid_name(name: &str) -> bool {
@@ -35,6 +42,9 @@ pub struct Event {
     pub time: u64,
     pub run: RunId,
     pub agent: String,
+    /// It belongs to the Everyone chat instead of the agent's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub everyone: bool,
     #[serde(flatten)]
     pub what: What,
 }
@@ -45,6 +55,12 @@ pub enum What {
     /// What the owner asked. The first one starts a run; later ones arrive while it works.
     Asked {
         text: String,
+        /// The same message went to several cards, and this isn't the first of them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeat: bool,
+        /// Another agent said this and not the owner: the lead handing out work, or the report on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// A piece of the agent's answer.
     Text {
@@ -81,6 +97,8 @@ pub enum What {
         state: EndState,
         text: String,
     },
+    /// The owner cleared this chat. It isn't part of a run, and what came before stays in the file.
+    Cleared,
 }
 
 impl What {
@@ -103,12 +121,21 @@ pub enum EndState {
 pub struct Project {
     pub name: String,
     pub folder: String,
+    /// Cards that are switched off here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+    /// What each card does here. [`Project::seat`] knows what holds for a card that isn't listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seats: BTreeMap<String, Seat>,
 }
 
 /// One agent on the board.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub name: String,
+    /// It leads in projects where nobody was given that role.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
     #[serde(flatten)]
     pub kind: CardKind,
 }
@@ -120,6 +147,33 @@ pub struct Card {
 pub enum CardKind {
     /// A model on the owner's own hardware. Its commands always run in the sandbox.
     ModelServer(ModelServer),
+    /// Claude Code, on the owner's own plan and with the owner's permissions.
+    ClaudeCode(Subscription),
+    /// Codex, on the owner's own plan. It works in its own sandbox.
+    Codex(Subscription),
+}
+
+impl Card {
+    /// What it runs on, for people.
+    pub fn runs_on(&self) -> String {
+        let with = |name: &str, s: &Subscription| s.model.as_ref().map_or(name.into(), |m| format!("{name}, {m}"));
+        match &self.kind {
+            CardKind::ModelServer(s) => s.model.clone(),
+            CardKind::ClaudeCode(s) => with("Claude Code", s),
+            CardKind::Codex(s) => with("Codex", s),
+        }
+    }
+}
+
+/// A command-line agent that's signed in to the owner's account.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Subscription {
+    /// Without one, the agent's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Where the program is, if it isn't in one of the usual places.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -135,6 +189,29 @@ pub struct ModelServer {
     pub max_tokens: u64,
 }
 
+impl ModelServer {
+    /// Settings for one of the models a server has. With only one, it doesn't need naming.
+    pub fn choose(url: &str, models: &[Offered], model: Option<&str>, context: Option<u64>) -> Result<Self, String> {
+        let names = || models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>().join(", ");
+        let found = match (model, models) {
+            (Some(name), all) => all.iter().find(|m| m.model == name).ok_or(format!("the server only has: {}", names()))?,
+            (None, [only]) => only,
+            (None, []) => return Err("the server has no model loaded".into()),
+            (None, _) => return Err(format!("say which model: {}", names())),
+        };
+        let context = context.or(found.context).ok_or("the server doesn't say how much context the model has, so you have to")?;
+        let max_tokens = default_max_tokens().min(context / 4);
+        Ok(ModelServer { url: url.into(), model: found.model.clone(), context, vision: false, max_tokens })
+    }
+
+    /// A name for its card: `qwen` for `Qwen/qwen3.5-122b`.
+    pub fn short_name(&self) -> String {
+        let last = self.model.rsplit('/').next().unwrap_or_default().to_lowercase();
+        let name: String = last.chars().skip_while(|c| !c.is_ascii_lowercase()).take_while(char::is_ascii_lowercase).take(32).collect();
+        if name.is_empty() { "model".into() } else { name }
+    }
+}
+
 fn default_max_tokens() -> u64 {
     8000
 }
@@ -143,15 +220,46 @@ fn default_max_tokens() -> u64 {
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Request {
     Status,
-    Projects,
+    /// Answers with an `Overview`, and another one whenever it changes if `follow`.
+    Overview {
+        #[serde(default)]
+        follow: bool,
+    },
     AddProject {
         project: Project,
+        /// Make the folder if it isn't there.
+        #[serde(default)]
+        create: bool,
     },
-    Cards,
+    /// Forget a project. Its folder and its history stay where they are.
+    RemoveProject {
+        project: String,
+    },
     AddCard {
         card: Card,
     },
-    /// Send a message to a card. Answers `Started`, then the run's events if `follow`.
+    RemoveCard {
+        card: String,
+    },
+    /// Say what a card does in one project. A new lead takes that role from the old one.
+    SetSeat {
+        project: String,
+        card: String,
+        seat: Seat,
+    },
+    /// Switch a card on or off in one project.
+    SwitchCard {
+        project: String,
+        card: String,
+        on: bool,
+    },
+    /// Which models a server has.
+    Models {
+        url: String,
+    },
+    /// Which agents and models this computer has that a card could run on.
+    Discover,
+    /// Send a message to a card, or to all of them with [`EVERYONE`]. Answers `Started`, then the runs' events if `follow`.
     Send {
         project: String,
         card: String,
@@ -161,16 +269,27 @@ pub enum Request {
         #[serde(default)]
         follow: bool,
     },
-    /// Events after `after`, stored ones first, then live; without it only new ones. Ends with the run if one is named.
+    /// Events after `after`, stored ones first, then live; without it only new ones. `recent` asks for the latest so
+    /// many instead. Ends with the run if one is named.
     Watch {
         project: String,
         #[serde(default)]
         run: Option<RunId>,
         #[serde(default)]
         after: Option<u64>,
+        #[serde(default)]
+        recent: Option<usize>,
     },
+    /// Stop one card, with [`EVERYONE`] what works for that chat, or without a card everything in the project.
     Stop {
         project: String,
+        #[serde(default)]
+        card: Option<String>,
+    },
+    /// Start a chat over. The old messages stay in the project's event file.
+    Clear {
+        project: String,
+        card: String,
     },
     Shutdown,
 }
@@ -185,18 +304,19 @@ pub enum Reply {
     Status {
         protocol: u32,
         version: String,
+        /// Changes with every build, so a client can tell that the daemon is an old one.
+        build: String,
         running: Vec<Running>,
     },
-    Projects {
-        projects: Vec<Project>,
+    Overview(Overview),
+    Models {
+        models: Vec<Offered>,
     },
-    Cards {
-        cards: Vec<Card>,
+    Found {
+        found: Vec<Found>,
     },
-    /// `joined` means the card was already working, and gets the message at its next move.
     Started {
-        run: RunId,
-        joined: bool,
+        runs: Vec<Started>,
     },
     Event {
         event: Event,
@@ -205,11 +325,66 @@ pub enum Reply {
     Alive,
 }
 
+/// Something on this computer that a card could run on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum Found {
+    ClaudeCode,
+    Codex,
+    Model {
+        url: String,
+        #[serde(flatten)]
+        offered: Offered,
+    },
+}
+
+/// Everything there is, and what it's doing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    pub projects: Vec<ProjectState>,
+    pub cards: Vec<CardState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectState {
+    pub project: Project,
+    pub running: Vec<Running>,
+    /// Chats where a card waits for the owner's answer.
+    pub blocked: Vec<String>,
+    /// When something last happened, in milliseconds since 1970. 0 is never.
+    pub last: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardState {
+    pub card: Card,
+    /// Whether its model server answers, if it has one and it's been checked.
+    pub up: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Running {
     pub project: String,
     pub agent: String,
     pub run: RunId,
+    pub everyone: bool,
+    /// It may change the project. Only one at a time can.
+    pub changes: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Started {
+    pub card: String,
+    pub run: RunId,
+    /// The card was already working, and gets the message as soon as it can.
+    pub joined: bool,
+}
+
+/// A model that a server has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Offered {
+    pub model: String,
+    pub context: Option<u64>,
 }
 
 #[cfg(test)]
@@ -229,13 +404,13 @@ mod tests {
     #[test]
     fn events_survive_a_round_trip_on_one_line() {
         let all = [
-            What::Asked { text: "two\nlines".into() },
+            What::Asked { text: "two\nlines".into(), repeat: false, by: None },
             What::ToolStarted { call: "c1".into(), name: "run_shell".into(), detail: "ls".into() },
             What::Usage { prompt: 1, completion: 2, millis: 3 },
             What::Ended { state: EndState::Blocked, text: "which color?".into() },
         ];
         for what in all {
-            let event = Event { seq: 1, time: 2, run: 3, agent: "qwen".into(), what };
+            let event = Event { seq: 1, time: 2, run: 3, agent: "qwen".into(), everyone: true, what };
             let line = json::to_string(&event).unwrap();
             assert!(!line.contains('\n'));
             assert_eq!(json::from_str::<Event>(&line).unwrap(), event);
@@ -243,10 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_model() {
+        let offered = |model: &str, context| Offered { model: model.into(), context };
+        let one = [offered("Qwen/Qwen3.5-122b", Some(131_072))];
+        let server = ModelServer::choose("http://x/v1", &one, None, None).unwrap();
+        assert_eq!((server.context, server.max_tokens, server.short_name().as_str()), (131_072, 8000, "qwen"));
+        assert_eq!(ModelServer::choose("u", &one, None, Some(4000)).unwrap().max_tokens, 1000);
+        let two = [offered("a", None), offered("b", None)];
+        assert!(ModelServer::choose("u", &two, None, None).unwrap_err().contains("a, b"));
+        assert!(ModelServer::choose("u", &two, Some("b"), None).unwrap_err().contains("context"));
+        assert!(ModelServer::choose("u", &two, Some("c"), None).is_err());
+    }
+
+    #[test]
     fn cards_are_readable_json() {
         let text = r#"{"name":"qwen","kind":"model_server","url":"http://127.0.0.1:8001/v1","model":"q","context":131072}"#;
         let card: Card = json::from_str(text).unwrap();
-        let CardKind::ModelServer(server) = &card.kind;
+        let CardKind::ModelServer(server) = &card.kind else { panic!("{card:?}") };
         assert_eq!((server.max_tokens, server.vision), (8000, false));
         assert_eq!(json::from_str::<Card>(&json::to_string(&card).unwrap()).unwrap(), card);
     }

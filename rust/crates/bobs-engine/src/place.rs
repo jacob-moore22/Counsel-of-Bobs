@@ -1,92 +1,198 @@
-use bobs_proto::{EndState, Event, Project, RunId, Running, Stop, What};
+use crate::signal::Signal;
+use bobs_proto::{EVERYONE, EndState, Event, Project, ProjectState, RunId, Running, Stop, What};
 use bobs_store::{EventLog, Paths};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// How far a watcher may fall behind before it's let go. It can ask again from the last event it got.
 const BEHIND: usize = 10_000;
+/// Messages of the Everyone chat that are kept at hand for the agents.
+const REMEMBER: usize = 40;
 
 /// A project that's open.
 pub struct Place {
-    pub project: Project,
     open: Mutex<Open>,
 }
 
 pub struct Open {
+    pub project: Project,
     pub log: EventLog,
-    pub running: Option<Active>,
+    pub running: Vec<Active>,
+    pub known: Known,
     watchers: Vec<Watcher>,
+    signal: Arc<Signal>,
 }
 
 pub struct Active {
     pub run: RunId,
     pub card: String,
+    pub everyone: bool,
+    pub changes: bool,
     pub stop: Stop,
     /// Messages it hasn't seen yet.
     pub inbox: Vec<String>,
 }
 
+/// A message in the Everyone chat.
+pub struct Said {
+    pub seq: u64,
+    pub who: String,
+    pub text: String,
+}
+
+/// Where the chats stand, worked out from the events.
+#[derive(Default)]
+pub struct Known {
+    said: VecDeque<Said>,
+    /// The last event a card saw, for its own chat and for the Everyone chat.
+    seen: BTreeMap<(String, bool), u64>,
+    blocked: BTreeSet<(String, bool)>,
+    last: u64,
+}
+
 struct Watcher {
-    run: Option<RunId>,
+    /// Empty is every run.
+    runs: Vec<RunId>,
     to: SyncSender<Event>,
 }
 
 /// First read what's stored after `after` up to `last`, then take what's `live`. Nothing is missed or doubled.
 pub struct Watching {
-    pub run: Option<RunId>,
+    /// Empty for everything in the project.
+    pub runs: Vec<RunId>,
     pub after: u64,
     pub last: u64,
     /// Closed when the watcher fell too far behind.
     pub live: Receiver<Event>,
-    /// Whether anything can still come.
-    pub going: bool,
+}
+
+impl Known {
+    fn note(&mut self, event: &Event) {
+        self.last = event.time;
+        let key = (event.agent.clone(), event.everyone);
+        match &event.what {
+            // The team's own talk is in the lead's memory already, and isn't the owner's word.
+            What::Asked { by: Some(_), .. } => {
+                self.blocked.remove(&key);
+            }
+            What::Asked { text, repeat, by: None } => {
+                self.seen.insert(key.clone(), event.seq);
+                self.blocked.remove(&key);
+                if event.everyone && !repeat {
+                    self.say(event.seq, "your owner", text);
+                }
+            }
+            What::Ended { state, text } => {
+                if *state == EndState::Blocked {
+                    self.blocked.insert(key);
+                }
+                if event.everyone && matches!(state, EndState::Done | EndState::Blocked) && text.trim() != "PASS" {
+                    self.say(event.seq, &event.agent, text);
+                }
+            }
+            What::Cleared if event.agent == EVERYONE => {
+                self.said.clear();
+                self.blocked.retain(|(_, everyone)| !everyone);
+            }
+            What::Cleared => {
+                self.seen.remove(&key);
+                self.blocked.remove(&key);
+            }
+            _ => {}
+        }
+    }
+
+    fn say(&mut self, seq: u64, who: &str, text: &str) {
+        self.said.push_back(Said { seq, who: who.into(), text: text.into() });
+        if self.said.len() > REMEMBER {
+            self.said.pop_front();
+        }
+    }
+
+    /// What was said in the Everyone chat since the card last looked. In that chat itself, it knows its own words.
+    pub fn news(&self, card: &str, everyone: bool) -> Vec<&Said> {
+        let seen = self.seen.get(&(card.to_string(), everyone)).copied().unwrap_or(0);
+        self.said.iter().filter(|s| s.seq > seen && !(everyone && s.who == card)).collect()
+    }
 }
 
 impl Place {
-    pub fn open(project: Project, paths: &Paths) -> io::Result<Self> {
-        let mut log = EventLog::open(&paths.events(&project.name))?;
-        for (run, agent) in log.unfinished()? {
-            log.add(run, &agent, What::Ended { state: EndState::Error, text: "bobs was closed while this was running".into() })?;
+    pub fn open(project: Project, paths: &Paths, signal: Arc<Signal>) -> io::Result<Self> {
+        let mut known = Known::default();
+        let mut log = EventLog::open(&paths.events(&project.name), |event| known.note(event))?;
+        for (run, agent, everyone) in log.unfinished()? {
+            let text = "bobs was closed while this was running".into();
+            known.note(&log.add(run, &agent, everyone, What::Ended { state: EndState::Error, text })?);
         }
-        Ok(Place { project, open: Mutex::new(Open { log, running: None, watchers: Vec::new() }) })
+        Ok(Place { open: Mutex::new(Open { project, log, running: Vec::new(), known, watchers: Vec::new(), signal }) })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    pub fn running(&self) -> Option<Running> {
-        let open = self.lock();
-        open.running.as_ref().map(|a| Running { project: self.project.name.clone(), agent: a.card.clone(), run: a.run })
-    }
 }
 
 impl Open {
+    pub fn state(&self) -> ProjectState {
+        let running = self.running.iter().map(|a| Running {
+            project: self.project.name.clone(),
+            agent: a.card.clone(),
+            run: a.run,
+            everyone: a.everyone,
+            changes: a.changes,
+        });
+        let blocked = self.known.blocked.iter().map(|(card, everyone)| if *everyone { EVERYONE } else { card }.to_string());
+        let blocked: BTreeSet<_> = blocked.collect();
+        ProjectState {
+            project: self.project.clone(),
+            running: running.collect(),
+            blocked: blocked.into_iter().collect(),
+            last: self.known.last,
+        }
+    }
+
+    pub fn active(&mut self, run: RunId) -> Option<&mut Active> {
+        self.running.iter_mut().find(|a| a.run == run)
+    }
+
+    pub fn busy(&mut self, card: &str, everyone: bool) -> Option<&mut Active> {
+        self.running.iter_mut().find(|a| a.card == card && a.everyone == everyone)
+    }
+
     /// Store an event and pass it on.
-    pub fn add(&mut self, run: RunId, agent: &str, what: What) -> io::Result<()> {
-        let event = self.log.add(run, agent, what)?;
-        self.watchers.retain(|w| w.run.is_some_and(|r| r != run) || w.to.try_send(event.clone()).is_ok());
+    pub fn add(&mut self, run: RunId, agent: &str, everyone: bool, what: What) -> io::Result<()> {
+        let event = self.log.add(run, agent, everyone, what)?;
+        self.known.note(&event);
+        self.watchers.retain(|w| !w.wants(run) || w.to.try_send(event.clone()).is_ok());
         Ok(())
     }
 
-    pub fn end(&mut self, state: EndState, text: &str) {
-        if let Some(active) = self.running.take() {
-            if let Err(e) = self.add(active.run, &active.card, What::Ended { state, text: text.into() }) {
-                eprintln!("couldn't store the end of run {}: {e}", active.run);
-            }
-            // Watchers of this run have everything they'll ever get.
-            self.watchers.retain(|w| w.run != Some(active.run));
+    pub fn end(&mut self, run: RunId, state: EndState, text: &str) {
+        let Some(at) = self.running.iter().position(|a| a.run == run) else { return };
+        let active = self.running.remove(at);
+        if let Err(e) = self.add(run, &active.card, active.everyone, What::Ended { state, text: text.into() }) {
+            eprintln!("couldn't store the end of run {run}: {e}");
         }
+        // Whoever only watched this has everything there will ever be.
+        let running = &self.running;
+        self.watchers.retain(|w| w.runs.is_empty() || w.runs.iter().any(|r| running.iter().any(|a| a.run == *r)));
+        self.signal.raise();
     }
 
-    pub fn watch(&mut self, run: Option<RunId>, after: Option<u64>) -> Watching {
+    /// Watch some runs, or everything if `runs` is empty.
+    pub fn watch(&mut self, runs: Vec<RunId>, after: u64) -> Watching {
         let (to, live) = sync_channel(BEHIND);
-        let going = run.is_none() || self.running.as_ref().map(|a| a.run) == run;
-        if going {
-            self.watchers.push(Watcher { run, to });
+        if runs.is_empty() || self.running.iter().any(|a| runs.contains(&a.run)) {
+            self.watchers.push(Watcher { runs: runs.clone(), to });
         }
-        let last = self.log.last_seq();
-        Watching { run, after: after.unwrap_or(last), last, live, going }
+        Watching { runs, after, last: self.log.last_seq(), live }
+    }
+}
+
+impl Watcher {
+    fn wants(&self, run: RunId) -> bool {
+        self.runs.is_empty() || self.runs.contains(&run)
     }
 }

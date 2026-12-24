@@ -4,7 +4,7 @@
 //! It doesn't matter where the model runs. The tools always work on this computer, in this project.
 
 use crate::tools::{Tools, list};
-use crate::{End, Host, history};
+use crate::{End, Host, RULES, Turn, history};
 use bobs_models::{Answer, Ask, Error, Message, Model, Piece, Role};
 use bobs_proto::json::Value;
 use bobs_proto::{EndState, Stop, What};
@@ -44,43 +44,38 @@ impl Default for Settings {
 }
 
 pub struct NativeLoop<'a> {
-    pub name: &'a str,
     pub model: &'a dyn Model,
     pub sandbox: &'a Sandbox,
     pub settings: Settings,
 }
 
 impl NativeLoop<'_> {
-    fn instructions(&self) -> String {
+    fn instructions(&self, turn: &Turn) -> String {
         format!(
-            "You are {}, an agent working on a project on your owner's computer. {}\n\n\
-             Answer questions directly. When there's work to do, do all of it with your tools, without stopping to ask, and check your own work \
-             before you finish. Each command must finish within {} seconds. Keep printed output short, because all of it stays in your context. \
-             When everything is done, reply WITHOUT a tool call, once, with a short report of what you did and what's still open.\n\
-             If you truly can't go on without an answer, reply without a tool call, starting with BLOCKED: and say exactly what you need.\n\
-             Never invent facts, results or sources. Say what you didn't check. \
-             Don't send anything to other people, publish anything or spend money.",
-            self.name,
+            "{}\n\n{}\n\n{RULES}\n\n\
+             Work with your tools, and reply WITHOUT a tool call only when everything is done. Each command must finish within {} seconds. \
+             Keep printed output short, because all of it stays in your context.",
+            turn.about,
             self.sandbox.describe(),
             self.settings.command_time.as_secs(),
         )
     }
 
-    /// Work on `ask` until it's done. `conversation` is what [`Host::save`] last got, or empty.
-    pub fn run(&self, mut conversation: Vec<Message>, ask: &str, host: &dyn Host, stop: &Stop) -> End {
-        history::resume(&mut conversation, self.instructions());
-        conversation.push(Message::user(ask));
+    /// Work on a turn until it's done. `conversation` is what [`Host::save`] last got, or empty.
+    pub fn run(&self, turn: &Turn, mut conversation: Vec<Message>, host: &dyn Host, stop: &Stop) -> End {
+        history::resume(&mut conversation, self.instructions(turn));
+        conversation.push(Message::user(turn.ask.as_str()));
         host.save(&conversation);
-        let end = self.work(&mut conversation, host, stop);
+        let end = self.work(&mut conversation, turn.changes, host, stop);
         history::drop_images(&mut conversation);
         host.save(&conversation);
         end
     }
 
-    fn work(&self, talk: &mut Vec<Message>, host: &dyn Host, stop: &Stop) -> End {
+    fn work(&self, talk: &mut Vec<Message>, changes: bool, host: &dyn Host, stop: &Stop) -> End {
         let set = &self.settings;
         let tools = Tools { sandbox: self.sandbox, stop, vision: set.vision, time: set.command_time };
-        let (list, end) = (list(set.vision), Instant::now() + set.run_time);
+        let (list, end) = (list(set.vision, changes), Instant::now() + set.run_time);
         // The tools' descriptions and the answer need room too.
         let tools_size = list.to_string().len() / 3;
         let most = (set.context.saturating_sub(set.max_tokens) as usize).saturating_sub(tools_size);
@@ -146,8 +141,9 @@ impl NativeLoop<'_> {
                     talk.push(Message::user(TOO_LONG));
                     continue;
                 }
-                if text.to_uppercase().trim_start_matches(['*', '#', ' ']).starts_with("BLOCKED") {
-                    return End::new(EndState::Blocked, text);
+                let end = End::answer(text.as_str());
+                if end.state == EndState::Blocked {
+                    return end;
                 }
                 if text.ends_with(':') && !nudged {
                     nudged = true;
@@ -156,7 +152,7 @@ impl NativeLoop<'_> {
                 }
                 let more = host.messages(); // the last chance for something that came in during this answer
                 if more.is_empty() {
-                    return End::new(EndState::Done, text);
+                    return end;
                 }
                 talk.extend(more.into_iter().map(Message::user));
                 continue;

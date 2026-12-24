@@ -1,6 +1,6 @@
 //! The loop with a model that follows a script. The tools are real and run in the real sandbox.
 
-use bobs_agents::{End, Host, NativeLoop, Settings};
+use bobs_agents::{End, Host, NativeLoop, Settings, Turn};
 use bobs_models::{Answer, Ask, Content, Error, Function, Message, Model, Piece, Role, ToolCall};
 use bobs_proto::{EndState, Stop, What, json};
 use bobs_sandbox::{Rules, Sandbox};
@@ -62,6 +62,10 @@ fn shell(command: &str) -> Reply {
     call("run_shell", json::json!({"command": command}))
 }
 
+fn turn(ask: &str) -> Turn {
+    Turn { about: "You are qwen.".into(), ask: ask.into(), changes: true }
+}
+
 type OnEvent = Box<dyn Fn(&What, &Stop)>;
 
 struct Fixture {
@@ -115,9 +119,9 @@ impl Fixture {
 
     fn run(&self, ask: &str) -> End {
         let sandbox = Sandbox::new(&self.top.join("project"), &self.top.join("private"), Rules::default()).unwrap();
-        let agent = NativeLoop { name: "qwen", model: &self.model, sandbox: &sandbox, settings: self.settings };
+        let agent = NativeLoop { model: &self.model, sandbox: &sandbox, settings: self.settings };
         let conversation = self.saved.lock().unwrap().clone();
-        let end = agent.run(conversation, ask, self, &self.stop);
+        let end = agent.run(&turn(ask), conversation, self, &self.stop);
         if end.state != EndState::Stopped {
             assert!(self.model.replies.lock().unwrap().is_empty(), "the script wasn't finished: {end:?}");
         }
@@ -281,8 +285,8 @@ fn a_message_during_the_last_answer_isnt_lost() {
     }
     let f = Fixture::new(vec![say("Finished."), say("Did that too.")]);
     let sandbox = Sandbox::new(&f.top.join("project"), &f.top.join("private"), Rules::default()).unwrap();
-    let agent = NativeLoop { name: "qwen", model: &f.model, sandbox: &sandbox, settings: f.settings };
-    let end = agent.run(Vec::new(), "go", &Late(&f, Mutex::new(0)), &f.stop);
+    let agent = NativeLoop { model: &f.model, sandbox: &sandbox, settings: f.settings };
+    let end = agent.run(&turn("go"), Vec::new(), &Late(&f, Mutex::new(0)), &f.stop);
     assert_eq!(end.text, "Did that too.");
     assert_eq!(f.model.asked.lock().unwrap()[1].last().unwrap().text(), "one more thing");
 }

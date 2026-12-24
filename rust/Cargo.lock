@@ -41,6 +41,7 @@ dependencies = [
  "bobs-models",
  "bobs-proto",
  "bobs-sandbox",
+ "libc",
 ]
 
 [[package]]

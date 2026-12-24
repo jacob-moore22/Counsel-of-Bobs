@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.91"
 publish = false
 
 # The only outside libraries. Adding one needs the owner's OK; crates/bobs/tests/architecture.rs checks it.

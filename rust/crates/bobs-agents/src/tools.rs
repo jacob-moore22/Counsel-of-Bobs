@@ -44,7 +44,7 @@ impl Output {
     }
 }
 
-pub fn list(vision: bool) -> Value {
+pub fn list(vision: bool, changes: bool) -> Value {
     let tool = |name: &str, about: &str, fields: Value, needed: &[&str]| {
         json!({"type": "function", "function": {"name": name, "description": about,
                "parameters": {"type": "object", "properties": fields, "required": needed}}})
@@ -76,6 +76,9 @@ pub fn list(vision: bool) -> Value {
             &["path", "old_text", "new_text"],
         ),
     ];
+    if !changes {
+        tools.retain(|t| !matches!(t["function"]["name"].as_str(), Some("write_file" | "edit_file")));
+    }
     if vision {
         tools.push(tool("view_image", "Look at a PNG or JPG image.", json!({"path": path}), &["path"]));
     }

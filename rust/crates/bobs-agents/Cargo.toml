@@ -13,3 +13,4 @@ workspace = true
 bobs-proto.workspace = true
 bobs-models.workspace = true
 bobs-sandbox.workspace = true
+libc.workspace = true

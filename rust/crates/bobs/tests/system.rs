@@ -3,10 +3,11 @@
 use bobs_http::{Limits, Request, Responder, Server};
 use bobs_proto::json::{self, Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 struct Fixture {
@@ -17,6 +18,11 @@ struct Fixture {
 impl Fixture {
     /// `answer` gets the text of the last message, and what it returns is streamed.
     fn new(answer: impl Fn(&str, Responder) + Send + Sync + 'static) -> Self {
+        Self::with(move |_, last, to| answer(last, to))
+    }
+
+    /// This one also gets the instructions.
+    fn with(answer: impl Fn(&str, &str, Responder) + Send + Sync + 'static) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let top = std::env::temp_dir().join(format!("bobs-system-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(top.join("shop/src")).unwrap();
@@ -25,12 +31,14 @@ impl Fixture {
                 return to.send(200, "application/json", br#"{"data":[{"id":"pretend","max_model_len":32000}]}"#).unwrap();
             }
             let body: Value = json::from_slice(&r.body).unwrap();
-            answer(body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap(), to);
+            let messages = body["messages"].as_array().unwrap();
+            let text = |m: &Value| m["content"].as_str().unwrap().to_string();
+            answer(&text(&messages[0]), &text(messages.last().unwrap()), to);
         });
         let server = server.unwrap();
         let f = Fixture { top, _server: server };
         let url = format!("http://{}/v1", f._server.address());
-        f.ok(&["card", "add", "qwen", "--url", &url]);
+        f.ok(&["card", "add", &url, "qwen"]);
         f.ok(&["project", "add", "."]);
         f
     }
@@ -179,6 +187,216 @@ fn daemon_of(f: &Fixture) -> u32 {
     let all = fs::read_dir("/proc").unwrap().flatten().filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok());
     let mut ours = all.filter(|p| fs::read_link(format!("/proc/{p}/fd/2")).is_ok_and(|l| l == log));
     ours.next().expect("the daemon isn't there")
+}
+
+/// A second card on the same pretend server.
+fn add_bob(f: &Fixture) {
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "bob"]);
+}
+
+#[test]
+fn everyone_answers_at_once_and_only_the_lead_changes_things() {
+    let f = Fixture::with(|about, last, to| {
+        let lead = about.contains("You are qwen,");
+        match last {
+            "hi all" => {
+                std::thread::sleep(Duration::from_millis(700));
+                say(to, if lead { "I lead." } else { "PASS" });
+            }
+            // Both try to write. Only the lead's sandbox lets it.
+            last if last.ends_with("make it") => shell(to, &format!("echo x > src/{}", if lead { "lead" } else { "other" })),
+            last if last.contains("Read-only") => say(to, "could not"),
+            _ => say(to, "did it"),
+        }
+    });
+    add_bob(&f);
+    assert_eq!(f.ok(&["roles"]), "qwen  lead  priority 10\nbob  worker  priority 10\n");
+    let start = Instant::now();
+    let shown = f.ok(&["send", "everyone", "hi all"]);
+    assert!(start.elapsed() < Duration::from_millis(1300), "they took turns");
+    assert!(shown.contains("qwen:\nI lead.") && shown.contains("bob:\nPASS"), "{shown}");
+    let shown = f.ok(&["send", "everyone", "make it"]);
+    assert!(shown.contains("qwen:\ndid it") && shown.contains("bob:\ncould not"), "{shown}");
+    assert!(f.top.join("shop/src/lead").exists() && !f.top.join("shop/src/other").exists());
+
+    f.ok(&["role", "bob", "lead,reviewer", "--priority", "7"]);
+    assert_eq!(f.ok(&["roles"]), "qwen  worker  priority 10\nbob  lead, reviewer  priority 7\n");
+    assert!(f.fails(&["role", "bob", "boss"]).contains("isn't a role"));
+}
+
+/// The lead hands out work: roles and priorities decide who gets it, only a worker may change files, and a card that
+/// fails is replaced by the next.
+#[test]
+fn the_lead_hands_work_to_the_best_free_card() {
+    let f = Fixture::with(|about, last, to| {
+        let me = about.split_once("You are ").unwrap().1.split_once(',').unwrap().0;
+        match (me, last) {
+            ("qwen", "build it") => {
+                let team = about.split_once("You can hand work").unwrap().1;
+                assert!(team.find("- cheap: worker, reviewer; priority 5").unwrap() < team.find("- bob: worker; priority 20").unwrap());
+                say(to, "I'll share this.\n\nHAND worker: write made\nHAND reviewer: try to write bad\nHAND researcher: dig");
+            }
+            ("qwen", last) if last.contains("what your team reports") => {
+                let all = ["## cheap\n\nmade by cheap", "## cheap\n\nI can only look", "Nobody else here has the role researcher"];
+                say(to, if all.iter().all(|t| last.contains(t)) { "All parts are in." } else { last });
+            }
+            ("qwen", "again") => say(to, "HAND worker: write second"),
+            (_, "write made") => shell(to, "echo x > src/made"),
+            (_, "try to write bad") => shell(to, "echo x > src/bad"),
+            (_, last) if last.contains("Read-only") => say(to, "I can only look"),
+            (who, _) => say(to, &format!("made by {who}")),
+        }
+    });
+    add_bob(&f);
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "cheap"]);
+    f.ok(&["role", "cheap", "worker,reviewer", "--priority", "5"]);
+    f.ok(&["role", "bob", "worker", "--priority", "20"]);
+    let shown = f.ok(&["send", "qwen", "build it"]);
+    assert!(shown.contains("cheap does this as worker (priority 5)") && shown.contains("All parts are in."), "{shown}");
+    assert!(f.top.join("shop/src/made").exists() && !f.top.join("shop/src/bad").exists());
+
+    // Its server is gone, so the next one by priority gets the work.
+    f.ok(&["card", "remove", "cheap"]);
+    let cards = f.top.join("home/config/cards.json");
+    f.ok(&["shutdown"]);
+    let mut all: Value = json::from_slice(&fs::read(&cards).unwrap()).unwrap();
+    let mut gone = all[1].clone();
+    (gone["name"], gone["url"]) = (json!("gone"), json!("http://127.0.0.1:9/v1"));
+    all.as_array_mut().unwrap().push(gone);
+    fs::write(&cards, json::to_vec(&all).unwrap()).unwrap();
+    f.ok(&["role", "gone", "worker", "--priority", "1"]);
+    let shown = f.ok(&["send", "qwen", "again"]);
+    assert!(shown.contains("gone failed") && shown.contains("bob does this as worker (priority 20)"), "{shown}");
+}
+
+#[test]
+fn nobody_reviews_their_own_work_if_there_is_someone_else() {
+    let f = Fixture::with(|about, last, to| match last {
+        "go" => say(to, "HAND worker: work"),
+        last if last.contains("worked") => say(to, "HAND reviewer: review"),
+        last if last.contains("## ") => say(to, "All done."),
+        "work" => say(to, "worked"),
+        _ => say(to, if about.contains("asks you to do this as reviewer") { "checked" } else { "wrong role" }),
+    });
+    add_bob(&f);
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "carol"]);
+    f.ok(&["role", "bob", "worker,reviewer", "--priority", "1"]);
+    f.ok(&["role", "carol", "worker,reviewer", "--priority", "9"]);
+    let shown = f.ok(&["send", "qwen", "go"]);
+    for want in ["bob does this as worker", "carol does this as reviewer", "carol to qwen: checked", "All done."] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+}
+
+#[test]
+fn stopping_the_lead_stops_its_helpers() {
+    let f = Fixture::with(|_, last, to| match last {
+        "go" => say(to, "HAND worker: slow"),
+        "slow" => shell(to, "echo begun; sleep 30"),
+        _ => say(to, "ok"),
+    });
+    add_bob(&f);
+    f.ok(&["send", "--detach", "qwen", "go"]);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !f.ok(&["status"]).contains("bob") {
+        assert!(Instant::now() < end, "bob never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.ok(&["stop", "qwen"]);
+    f.wait_until_idle();
+}
+
+#[test]
+fn a_card_knows_what_everyone_said_but_hears_it_once() {
+    let f = Fixture::new(|last, to| match last {
+        "the color is teal" => say(to, "Noted."),
+        // The question itself comes after the background.
+        last => say(
+            to,
+            &format!(
+                "teal={} noted={} asked={}",
+                last.contains("your owner: the color is teal"),
+                last.contains("Noted."),
+                last.ends_with("what color?")
+            ),
+        ),
+    });
+    f.ok(&["send", "everyone", "the color is teal"]);
+    assert!(f.ok(&["send", "qwen", "what color?"]).contains("teal=true noted=true asked=true"));
+    assert!(f.ok(&["send", "qwen", "what color?"]).contains("teal=false noted=false asked=true"));
+}
+
+#[test]
+fn while_one_card_changes_the_project_another_can_look() {
+    let f = Fixture::with(|about, last, to| match last {
+        "long" => shell(to, "echo begun; sleep 30"),
+        "look" if about.contains("not change anything") => shell(to, "echo x > src/bad; ls"),
+        "write" => shell(to, "echo x > src/good"),
+        last => say(to, if last.contains("Read-only") { "I can only look." } else { "ok" }),
+    });
+    add_bob(&f);
+    f.ok(&["send", "--detach", "qwen", "long"]);
+    let shown = f.ok(&["send", "bob", "look"]);
+    assert!(shown.contains("qwen is working in this project now") && shown.contains("I can only look."), "{shown}");
+    assert!(!f.top.join("shop/src/bad").exists());
+    assert!(f.fails(&["card", "remove", "qwen"]).contains("still working"));
+    assert!(f.fails(&["project", "remove", "shop"]).contains("still working"));
+    assert!(f.fails(&["stop", "bob"]).contains("nothing is working"));
+    f.ok(&["stop", "qwen"]);
+    f.wait_until_idle();
+    f.ok(&["send", "bob", "write"]);
+    assert!(f.top.join("shop/src/good").exists());
+    f.ok(&["project", "remove", "shop"]);
+    assert_eq!(f.ok(&["projects"]), "");
+    assert!(f.top.join("shop/src/good").exists(), "removing a project must not touch its folder");
+}
+
+#[test]
+fn an_idle_daemon_of_another_build_is_replaced() {
+    let f = Fixture::new(|_, to| say(to, "ok"));
+    let old = daemon_of(&f);
+    let copy = f.top.join("bobs-new");
+    fs::copy(env!("CARGO_BIN_EXE_bobs"), &copy).unwrap();
+    let mut c = Command::new(&copy);
+    let done = c.arg("projects").env("BOBS_HOME", f.top.join("home")).current_dir(f.top.join("shop")).output().unwrap();
+    assert!(done.status.success() && String::from_utf8_lossy(&done.stdout).contains("shop"), "{done:?}");
+    assert_ne!(daemon_of(&f), old);
+}
+
+/// A daemon that speaks an older protocol, and answers `Status` with this list of what's running.
+fn old_daemon(f: &Fixture, running: &'static str) -> Receiver<()> {
+    let (stopped, told) = channel();
+    f.ok(&["shutdown"]);
+    let socket = f.top.join("home/run/daemon.sock");
+    let _ = fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let reply = format!(r#"{{"is":"status","protocol":1,"version":"0","build":"old","running":{running}}}"#);
+            let stop = line.contains("shutdown");
+            let _ = (&stream).write_all((if stop { r#"{"is":"ok"}"#.into() } else { reply } + "\n").as_bytes());
+            if stop {
+                return stopped.send(()).unwrap();
+            }
+        }
+    });
+    told
+}
+
+#[test]
+fn a_daemon_with_an_older_protocol_is_replaced_too() {
+    let f = Fixture::new(|_, to| say(to, "ok"));
+    let old = old_daemon(&f, "[]");
+    assert!(f.ok(&["projects"]).contains("shop"));
+    old.recv_timeout(Duration::from_secs(5)).expect("it was never asked to stop");
+    // Its work isn't cut off, but you can choose to.
+    let old = old_daemon(&f, r#"[{"unknown":"shape"}]"#);
+    assert!(f.fails(&["projects"]).contains("still working"));
+    f.ok(&["shutdown"]);
+    old.recv_timeout(Duration::from_secs(5)).expect("it was never asked to stop");
+    assert!(f.ok(&["projects"]).contains("shop"));
 }
 
 #[test]

@@ -1,12 +1,12 @@
 //! The background program that owns all state. Clients reach it over a Unix socket in a folder only the owner can open.
 
-use bobs_engine::{Board, Watching};
+use bobs_engine::{Board, Sent, Watching};
 use bobs_http::read_line;
-use bobs_proto::{PROTOCOL, Reply, Request, What, json};
+use bobs_proto::{PROTOCOL, Reply, Request, json};
 use bobs_store::{Paths, listen, make_dir};
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
@@ -14,6 +14,14 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_REQUEST: usize = 8 << 20;
+const QUIET: Duration = Duration::from_secs(15);
+const CHECK_SERVERS: Duration = Duration::from_secs(30);
+
+/// Tells one build of this program from another.
+pub fn build() -> String {
+    // The path says "(deleted)" once a new build has replaced the file, so go through the running program itself.
+    fs::metadata("/proc/self/exe").map_or_else(|_| "?".into(), |m| format!("{}-{}-{}", m.ino(), m.mtime(), m.size()))
+}
 
 pub fn run(paths: &Paths) -> Result<(), String> {
     let start = || -> io::Result<(File, UnixListener, Arc<Board>)> {
@@ -27,6 +35,13 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         Ok((lock, listen(&paths.socket())?, board))
     };
     let (_lock, listener, board) = start().map_err(|e| format!("the daemon can't start: {e}"))?;
+    let checking = board.clone();
+    thread::spawn(move || {
+        loop {
+            checking.check_servers();
+            thread::sleep(CHECK_SERVERS);
+        }
+    });
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             thread::sleep(Duration::from_millis(50)); // such as too many open files
@@ -63,58 +78,79 @@ fn serve(board: &Board, stream: &UnixStream) -> io::Result<bool> {
     let ok = |done: Result<(), String>| done.map(|()| Reply::Ok);
     let reply = match request {
         Err(why) => Err(why),
-        Ok(Request::Shutdown) => return Ok(true),
-        Ok(Request::Status) => {
-            Ok(Reply::Status { protocol: PROTOCOL, version: env!("CARGO_PKG_VERSION").into(), running: board.running() })
-        }
-        Ok(Request::Projects) => Ok(Reply::Projects { projects: board.projects() }),
-        Ok(Request::Cards) => Ok(Reply::Cards { cards: board.cards() }),
-        Ok(Request::AddProject { project }) => ok(board.add_project(project)),
-        Ok(Request::AddCard { card }) => ok(board.add_card(card)),
-        Ok(Request::Stop { project }) => ok(board.stop(&project)),
-        Ok(Request::Send { project, card, text, fresh, follow }) => match board.send(&project, &card, &text, fresh, follow) {
-            Ok(started) => {
-                send(stream, &Reply::Started { run: started.run, joined: started.joined })?;
-                return started.watching.map_or(Ok(()), |w| pass_on(board, &project, w, stream)).map(|()| false);
+        Ok(request) => match request {
+            Request::Shutdown => return Ok(true),
+            Request::Status => Ok(Reply::Status {
+                protocol: PROTOCOL,
+                version: env!("CARGO_PKG_VERSION").into(),
+                build: build(),
+                running: board.running(),
+            }),
+            Request::Overview { follow: false } => Ok(Reply::Overview(board.overview())),
+            Request::Overview { follow: true } => return overviews(board, stream),
+            Request::AddProject { project, create } => ok(board.add_project(project, create)),
+            Request::RemoveProject { project } => ok(board.remove_project(&project)),
+            Request::AddCard { card } => {
+                let done = ok(board.add_card(card));
+                board.check_servers();
+                done
             }
-            Err(why) => Err(why),
-        },
-        Ok(Request::Watch { project, run, after }) => match board.watch(&project, run, after) {
-            Ok(watching) => return pass_on(board, &project, watching, stream).map(|()| false),
-            Err(why) => Err(why),
+            Request::RemoveCard { card } => ok(board.remove_card(&card)),
+            Request::SetSeat { project, card, seat } => ok(board.set_seat(&project, &card, seat)),
+            Request::SwitchCard { project, card, on } => ok(board.switch_card(&project, &card, on)),
+            Request::Discover => Ok(Reply::Found { found: bobs_engine::discover(&bobs_engine::PORTS) }),
+            Request::Models { url } => Board::models(&url).map(|models| Reply::Models { models }),
+            Request::Stop { project, card } => ok(board.stop(&project, card.as_deref())),
+            Request::Clear { project, card } => ok(board.clear(&project, &card)),
+            Request::Send { project, card, text, fresh, follow } => match board.send(&project, &card, &text, fresh, follow) {
+                Ok(Sent { runs, watching }) => {
+                    send(stream, &Reply::Started { runs })?;
+                    return watching.map_or(Ok(()), |w| pass_on(board, &project, &w, stream)).map(|()| false);
+                }
+                Err(why) => Err(why),
+            },
+            Request::Watch { project, run, after, recent } => match board.watch(&project, run, after, recent) {
+                Ok(watching) => return pass_on(board, &project, &watching, stream).map(|()| false),
+                Err(why) => Err(why),
+            },
         },
     };
     send(stream, &reply.unwrap_or_else(|message| Reply::Error { message }))?;
     Ok(false)
 }
 
-/// Send events until the run ends, or for as long as the client is there.
-fn pass_on(board: &Board, project: &str, watching: Watching, stream: &UnixStream) -> io::Result<()> {
-    let Watching { run, mut after, last, live, going } = watching;
+/// Send the overview now and whenever it changes, for as long as the client is there.
+fn overviews(board: &Board, stream: &UnixStream) -> io::Result<bool> {
     loop {
-        let events = match board.stored(project, after, last, run) {
-            Ok(events) => events,
-            Err(message) => return send(stream, &Reply::Error { message }),
-        };
-        let Some(newest) = events.last() else { break };
-        after = newest.seq;
-        for event in events {
-            send(stream, &Reply::Event { event })?;
+        let seen = board.signal.count();
+        send(stream, &Reply::Overview(board.overview()))?;
+        while !board.signal.wait(seen, QUIET) {
+            send(stream, &Reply::Alive)?;
         }
     }
-    if !going {
-        return Ok(());
+}
+
+/// Send events until the runs have ended, or for as long as the client is there.
+fn pass_on(board: &Board, project: &str, watching: &Watching, stream: &UnixStream) -> io::Result<()> {
+    let mut after = watching.after;
+    loop {
+        match board.stored(project, watching, after) {
+            Err(message) => return send(stream, &Reply::Error { message }),
+            Ok((events, next)) => {
+                for event in events {
+                    send(stream, &Reply::Event { event })?;
+                }
+                let Some(next) = next else { break };
+                after = next;
+            }
+        }
     }
     loop {
-        match live.recv_timeout(Duration::from_secs(15)) {
-            Ok(event) => {
-                let over = run.is_some() && matches!(event.what, What::Ended { .. });
-                send(stream, &Reply::Event { event })?;
-                if over {
-                    return Ok(());
-                }
-            }
+        match watching.live.recv_timeout(QUIET) {
+            Ok(event) => send(stream, &Reply::Event { event })?,
             Err(RecvTimeoutError::Timeout) => send(stream, &Reply::Alive)?,
+            // For named runs, this is how their end shows.
+            Err(RecvTimeoutError::Disconnected) if !watching.runs.is_empty() => return Ok(()),
             Err(RecvTimeoutError::Disconnected) => {
                 let message = "this window couldn't keep up; the work goes on, so watch again".into();
                 return send(stream, &Reply::Error { message });

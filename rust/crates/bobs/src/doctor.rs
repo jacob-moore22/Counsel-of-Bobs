@@ -1,7 +1,8 @@
 //! Checks that everything works, and says what to do if it doesn't.
 
+use bobs_agents::find;
 use bobs_models::OpenAiServer;
-use bobs_proto::{Card, CardKind};
+use bobs_proto::{Card, CardKind, ModelServer, Subscription};
 use bobs_sandbox::selftest;
 use bobs_store::{Paths, read_json};
 use std::fs;
@@ -34,19 +35,25 @@ pub fn run(paths: &Paths) -> Result<bool, String> {
         println!("cards: none yet; add one with `bobs card add`");
     }
     for card in cards {
-        let CardKind::ModelServer(server) = &card.kind;
-        let state = match OpenAiServer::models(&server.url) {
-            Err(e) => Err(e.to_string()),
-            Ok(models) => match models.iter().find(|(name, _)| *name == server.model) {
-                None => Err(format!("the server doesn't have {}", server.model)),
-                Some((_, Some(real))) if *real < server.context => {
-                    Err(format!("the card says {} tokens of context, but the server only has {real}", server.context))
-                }
-                Some(_) => Ok(()),
-            },
+        let program = |name: &str, s: &Subscription| find(name, s.program.as_deref()).map(drop);
+        let state = match &card.kind {
+            CardKind::ClaudeCode(s) => program("claude", s),
+            CardKind::Codex(s) => program("codex", s),
+            CardKind::ModelServer(server) => check(server),
         };
         good &= state.is_ok();
         println!("{}: {}", card.name, state.err().unwrap_or_else(|| "ok".into()));
     }
     Ok(good)
+}
+
+fn check(server: &ModelServer) -> Result<(), String> {
+    let models = OpenAiServer::models(&server.url).map_err(|e| e.to_string())?;
+    match models.iter().find(|(name, _)| *name == server.model) {
+        None => Err(format!("the server doesn't have {}", server.model)),
+        Some((_, Some(real))) if *real < server.context => {
+            Err(format!("the card says {} tokens of context, but the server only has {real}", server.context))
+        }
+        Some(_) => Ok(()),
+    }
 }

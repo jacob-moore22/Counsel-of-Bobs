@@ -1,6 +1,7 @@
 //! Shows events as plain text. Everything from a model or a command goes through [`printable`].
 
-use bobs_proto::{EndState, Event, What, printable};
+use bobs_proto::{EndState, Event, RunId, What, printable};
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, StdoutLock, Write};
 
 pub struct Show {
@@ -9,8 +10,9 @@ pub struct Show {
     /// Whether the cursor is at the start of a line.
     fresh: bool,
     last: Last,
-    /// Show who said it, for more than one run.
+    /// More than one run can be talking. Then each answer is shown whole, with who said it.
     names: bool,
+    waiting: BTreeMap<RunId, String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -25,7 +27,7 @@ impl Show {
     pub fn new(names: bool) -> Self {
         let out = io::stdout();
         let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
-        Show { out: out.lock(), color, fresh: true, last: Last::Other, names }
+        Show { out: out.lock(), color, fresh: true, last: Last::Other, names, waiting: BTreeMap::new() }
     }
 
     /// Part of something longer, such as an answer.
@@ -63,8 +65,28 @@ impl Show {
 
     pub fn event(&mut self, event: &Event) -> io::Result<()> {
         const DIM: &str = "2";
+        if self.names {
+            match &event.what {
+                What::Text { text } => {
+                    self.waiting.entry(event.run).or_default().push_str(text);
+                    return Ok(());
+                }
+                What::Thinking { .. } | What::ToolOutput { .. } | What::Usage { .. } | What::ToolEnded { .. } => return Ok(()),
+                _ => {}
+            }
+            let text = self.waiting.remove(&event.run).unwrap_or_default();
+            if !text.trim().is_empty() {
+                self.line("1", &format!("{}:", event.agent))?;
+                self.line("", text.trim())?;
+            }
+            if !matches!(event.what, What::Asked { .. } | What::Ended { state: EndState::Done, .. } | What::Cleared) {
+                write!(self.out, "[{}] ", event.agent)?;
+            }
+        }
         match &event.what {
-            What::Asked { text } if self.names => self.line("1", &format!("> {} (run {}): {text}", event.agent, event.run))?,
+            What::Asked { repeat: true, .. } | What::Cleared => {}
+            What::Asked { text, by: Some(by), .. } => self.line("1", &format!("{by} to {}: {text}", event.agent))?,
+            What::Asked { text, .. } if self.names => self.line("1", &format!("> {} (run {}): {text}", event.agent, event.run))?,
             What::Asked { .. } => {}
             What::Text { text } => self.piece(Last::Text, "", text)?,
             What::Thinking { text } if self.color => self.piece(Last::Thinking, DIM, text)?,

@@ -54,12 +54,13 @@ impl Paths {
         self.project(project).join("events.jsonl")
     }
 
-    pub fn conversation(&self, project: &str, card: &str) -> PathBuf {
-        self.project(project).join("conversations").join(format!("{card}.json"))
+    /// What a card remembers of a chat: its own one, or the one with everyone.
+    pub fn conversation(&self, project: &str, card: &str, everyone: bool) -> PathBuf {
+        self.project(project).join(if everyone { "conversations/everyone" } else { "conversations" }).join(format!("{card}.json"))
     }
 
     /// A card's private home folder inside the sandbox.
-    pub fn sandbox_home(&self, project: &str, card: &str) -> PathBuf {
-        self.project(project).join("homes").join(card)
+    pub fn sandbox_home(&self, project: &str, card: &str, everyone: bool) -> PathBuf {
+        self.project(project).join(if everyone { "homes/everyone" } else { "homes" }).join(card)
     }
 }

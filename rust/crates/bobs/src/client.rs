@@ -1,5 +1,6 @@
 //! Talks to the daemon, and starts it when it isn't running.
 
+use crate::daemon;
 use bobs_http::read_line;
 use bobs_proto::{PROTOCOL, Reply, Request, json};
 use bobs_store::{Paths, connect, make_dir};
@@ -14,8 +15,16 @@ use std::time::{Duration, Instant};
 
 const MAX_REPLY: usize = 64 << 20;
 
+#[derive(Clone)]
 pub struct Client {
     paths: Paths,
+}
+
+/// The daemon that's there now.
+struct Running {
+    protocol: u64,
+    build: String,
+    idle: bool,
 }
 
 /// The answers to one request, as they come.
@@ -34,11 +43,23 @@ impl Iterator for Replies {
 }
 
 impl Client {
-    /// Connect, starting the daemon first if need be.
+    /// Connect, starting the daemon first if need be. A daemon from an older build is replaced if it's idle.
     pub fn start(paths: Paths) -> Result<Self, String> {
         let client = Client { paths };
-        if client.is_running()? {
-            return Ok(client);
+        if let Some(found) = client.status()? {
+            if found.build == daemon::build() {
+                return Ok(client);
+            }
+            if !found.idle && found.protocol != u64::from(PROTOCOL) {
+                return Err("an older daemon is still working, and this version can't talk to it. Try again when it's done, \
+                            or stop its work with `bobs shutdown`"
+                    .into());
+            }
+            if !found.idle {
+                eprintln!("(The daemon is from another build of bobs, and still working. It's replaced once it's idle.)");
+                return Ok(client);
+            }
+            client.ask(&Request::Shutdown)?;
         }
         let log = client.paths.daemon_log();
         let spawn = || {
@@ -57,7 +78,7 @@ impl Client {
         spawn().map_err(|e| format!("couldn't start the daemon: {e}"))?;
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
-            if client.is_running()? {
+            if client.status()?.is_some() {
                 return Ok(client);
             }
             thread::sleep(Duration::from_millis(5));
@@ -68,19 +89,27 @@ impl Client {
     /// Connect only if the daemon is there.
     pub fn existing(paths: Paths) -> Result<Option<Self>, String> {
         let client = Client { paths };
-        Ok(client.is_running()?.then_some(client))
+        match connect(&client.paths.socket()) {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+            Err(e) => Err(format!("couldn't reach the daemon: {e}")),
+            Ok(_) => Ok(Some(client)),
+        }
     }
 
-    fn is_running(&self) -> Result<bool, String> {
+    /// What's running, if anything is. It can be any version, so this reads no more of the answer than it needs.
+    fn status(&self) -> Result<Option<Running>, String> {
         match connect(&self.paths.socket()) {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok(false),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok(None),
             Err(e) => return Err(format!("couldn't reach the daemon: {e}")),
             Ok(_) => {}
         }
-        match self.ask(&Request::Status)? {
-            Reply::Status { protocol, .. } if protocol == PROTOCOL => Ok(true),
-            _ => Err("the daemon is a different version; run `bobs shutdown` with the old one, then try again".into()),
-        }
+        let Replies(mut answer) = self.stream(&Request::Status)?;
+        let line = read_line(&mut answer, MAX_REPLY).map_err(|e| format!("lost the daemon: {e}"))?.unwrap_or_default();
+        let status: json::Value = json::from_slice(&line).unwrap_or_default();
+        let (Some(protocol), Some(running)) = (status["protocol"].as_u64(), status["running"].as_array()) else {
+            return Err("the daemon gave an answer that makes no sense. `bobs shutdown` stops it".into());
+        };
+        Ok(Some(Running { protocol, build: status["build"].as_str().unwrap_or_default().into(), idle: running.is_empty() }))
     }
 
     pub fn stream(&self, request: &Request) -> Result<Replies, String> {

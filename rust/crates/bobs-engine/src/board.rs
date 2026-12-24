@@ -1,9 +1,14 @@
-use crate::place::{Active, Place, Watching};
-use crate::work;
+use crate::place::{Active, Open, Place, Watching};
+use crate::{Signal, prompt, work};
+use bobs_agents::{Turn, find};
 use bobs_models::OpenAiServer;
-use bobs_proto::{Card, CardKind, EndState, Project, RunId, Running, Stop, What, valid_name};
+use bobs_proto::{
+    Card, CardKind, CardState, EVERYONE, EndState, Event, Offered, Overview, Project, Role, RunId, Running, Seat, Started, Stop, What,
+    valid_name,
+};
 use bobs_store::{Paths, make_dir, read_json, write_json};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,19 +18,31 @@ use std::time::{Duration, Instant};
 pub struct Board {
     paths: Paths,
     state: Mutex<State>,
+    /// Raised when the overview changes.
+    pub signal: Arc<Signal>,
 }
 
 struct State {
     cards: Vec<Card>,
+    /// Whether each card's model server answered the last time.
+    up: BTreeMap<String, bool>,
     projects: BTreeMap<String, Arc<Place>>,
     closing: bool,
 }
 
-pub struct Started {
-    pub run: RunId,
-    /// The card was already working and gets the message at its next move.
-    pub joined: bool,
+pub struct Sent {
+    pub runs: Vec<Started>,
     pub watching: Option<Watching>,
+}
+
+impl State {
+    fn card(&self, name: &str) -> Result<&Card, String> {
+        self.cards.iter().find(|c| c.name == name).ok_or_else(|| format!("there's no card called {name}"))
+    }
+
+    fn place(&self, name: &str) -> Result<Arc<Place>, String> {
+        self.projects.get(name).cloned().ok_or_else(|| format!("there's no project called {name}"))
+    }
 }
 
 impl Board {
@@ -33,42 +50,85 @@ impl Board {
         for dir in [&paths.config, &paths.data, &paths.run] {
             make_dir(dir)?;
         }
+        let signal = Arc::new(Signal::default());
         let cards = read_json(&paths.cards())?.unwrap_or_default();
         let mut projects = BTreeMap::new();
         for project in read_json::<Vec<Project>>(&paths.projects())?.unwrap_or_default() {
             if !valid_name(&project.name) {
                 return Err(io::Error::other(format!("{} has a project with a bad name", paths.projects().display())));
             }
-            projects.insert(project.name.clone(), Arc::new(Place::open(project, &paths)?));
+            projects.insert(project.name.clone(), Arc::new(Place::open(project, &paths, signal.clone())?));
         }
-        Ok(Board { paths, state: Mutex::new(State { cards, projects, closing: false }) })
+        Ok(Board { paths, state: Mutex::new(State { cards, up: BTreeMap::new(), projects, closing: false }), signal })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn place(&self, project: &str) -> Result<Arc<Place>, String> {
-        self.state().projects.get(project).cloned().ok_or_else(|| format!("there's no project called {project}"))
-    }
-
-    pub fn projects(&self) -> Vec<Project> {
-        self.state().projects.values().map(|p| p.project.clone()).collect()
-    }
-
-    pub fn cards(&self) -> Vec<Card> {
-        self.state().cards.clone()
+    pub fn overview(&self) -> Overview {
+        let state = self.state();
+        Overview {
+            projects: state.projects.values().map(|p| p.lock().state()).collect(),
+            cards: state.cards.iter().map(|c| CardState { card: c.clone(), up: state.up.get(&c.name).copied() }).collect(),
+        }
     }
 
     pub fn running(&self) -> Vec<Running> {
-        self.state().projects.values().filter_map(|p| p.running()).collect()
+        self.overview().projects.into_iter().flat_map(|p| p.running).collect()
     }
 
-    pub fn add_project(&self, mut project: Project) -> Result<(), String> {
+    /// Ask every card's model server whether it's there.
+    pub fn check_servers(&self) {
+        let cards = self.state().cards.clone();
+        let up: BTreeMap<_, _> = cards
+            .iter()
+            .filter_map(|c| match &c.kind {
+                CardKind::ModelServer(server) => Some((c.name.clone(), OpenAiServer::models(&server.url).is_ok())),
+                _ => None,
+            })
+            .collect();
+        let mut state = self.state();
+        if state.up != up {
+            state.up = up;
+            drop(state);
+            self.signal.raise();
+        }
+    }
+
+    pub fn models(url: &str) -> Result<Vec<Offered>, String> {
+        let models = OpenAiServer::models(url).map_err(|e| e.to_string())?;
+        Ok(models.into_iter().map(|(model, context)| Offered { model, context }).collect())
+    }
+
+    fn save_projects(&self, state: &State, extra: Option<&Project>) -> Result<(), String> {
+        let mut all: Vec<_> = state.projects.values().map(|p| p.lock().project.clone()).collect();
+        all.extend(extra.cloned());
+        write_json(&self.paths.projects(), &all).map_err(|e| e.to_string())?;
+        self.signal.raise();
+        Ok(())
+    }
+
+    /// Store a changed list of cards, and use it only if that worked.
+    fn set_cards(&self, state: &mut State, cards: Vec<Card>) -> Result<(), String> {
+        write_json(&self.paths.cards(), &cards).map_err(|e| e.to_string())?;
+        state.cards = cards;
+        self.signal.raise();
+        Ok(())
+    }
+
+    pub fn add_project(&self, mut project: Project, create: bool) -> Result<(), String> {
         check_name(&project.name)?;
         let folder = Path::new(&project.folder);
         if !folder.is_absolute() {
             return Err("the project's folder must be a full path".into());
+        }
+        let mut state = self.state();
+        if state.projects.contains_key(&project.name) {
+            return Err(format!("there's already a project called {}", project.name));
+        }
+        if create && !folder.exists() {
+            fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         }
         let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", project.folder))?;
         if !folder.is_dir() {
@@ -85,40 +145,93 @@ impl Board {
             return Err("your whole home folder can't be a project; choose a folder inside it".into());
         }
         project.folder = folder.to_str().ok_or("the folder's name isn't valid text")?.to_string();
-
-        let mut state = self.state();
-        if state.projects.contains_key(&project.name) {
-            return Err(format!("there's already a project called {}", project.name));
+        for other in state.projects.values() {
+            let other = &other.lock().project;
+            if overlap(Path::new(&other.folder), &folder) {
+                return Err(format!("that folder overlaps with the project {}", other.name));
+            }
         }
-        if let Some(other) = state.projects.values().find(|p| overlap(Path::new(&p.project.folder), &folder)) {
-            return Err(format!("that folder overlaps with the project {}", other.project.name));
-        }
-        let place = Place::open(project.clone(), &self.paths).map_err(|e| e.to_string())?;
-        let all: Vec<_> = state.projects.values().map(|p| &p.project).chain([&project]).collect();
-        write_json(&self.paths.projects(), &all).map_err(|e| e.to_string())?;
+        let place = Place::open(project.clone(), &self.paths, self.signal.clone()).map_err(|e| e.to_string())?;
+        self.save_projects(&state, Some(&project))?;
         state.projects.insert(project.name, Arc::new(place));
         Ok(())
     }
 
-    pub fn add_card(&self, card: Card) -> Result<(), String> {
+    pub fn remove_project(&self, name: &str) -> Result<(), String> {
+        let mut state = self.state();
+        let place = state.place(name)?;
+        if !place.lock().running.is_empty() {
+            return Err("something is still working there; stop it first".into());
+        }
+        state.projects.remove(name);
+        self.save_projects(&state, None).inspect_err(|_| {
+            state.projects.insert(name.into(), place);
+        })
+    }
+
+    pub fn add_card(&self, mut card: Card) -> Result<(), String> {
         check_name(&card.name)?;
-        let CardKind::ModelServer(server) = &card.kind;
-        OpenAiServer::new(server).map_err(|e| e.to_string())?;
-        if server.max_tokens == 0 || server.max_tokens > server.context / 2 {
-            return Err("max_tokens must be above 0 and at most half of the context".into());
+        if matches!(card.name.as_str(), EVERYONE | "you") {
+            return Err(format!("a card can't be called {}", card.name));
+        }
+        match &card.kind {
+            CardKind::ModelServer(server) => {
+                OpenAiServer::new(server).map_err(|e| e.to_string())?;
+                if server.max_tokens == 0 || server.max_tokens > server.context / 2 {
+                    return Err("max_tokens must be above 0 and at most half of the context".into());
+                }
+            }
+            CardKind::ClaudeCode(s) => drop(find("claude", s.program.as_deref())?),
+            CardKind::Codex(s) => drop(find("codex", s.program.as_deref())?),
         }
         let mut state = self.state();
         if state.cards.iter().any(|c| c.name == card.name) {
             return Err(format!("there's already a card called {}", card.name));
         }
-        let all: Vec<_> = state.cards.iter().chain([&card]).collect();
-        write_json(&self.paths.cards(), &all).map_err(|e| e.to_string())?;
-        state.cards.push(card);
-        Ok(())
+        card.lead = state.cards.is_empty(); // the first one leads until you say otherwise
+        let mut cards = state.cards.clone();
+        cards.push(card);
+        self.set_cards(&mut state, cards)
     }
 
-    /// Give a card something to do. If it's already working in this project, it gets the message at its next move.
-    pub fn send(&self, project: &str, card: &str, text: &str, fresh: bool, follow: bool) -> Result<Started, String> {
+    pub fn remove_card(&self, name: &str) -> Result<(), String> {
+        let mut state = self.state();
+        state.card(name)?;
+        if state.projects.values().any(|p| p.lock().running.iter().any(|a| a.card == name)) {
+            return Err(format!("{name} is still working; stop it first"));
+        }
+        let mut cards = state.cards.clone();
+        cards.retain(|c| c.name != name);
+        self.set_cards(&mut state, cards)?;
+        // A later card with the same name starts afresh.
+        state.projects.values().for_each(|p| drop(p.lock().project.seats.remove(name)));
+        self.save_projects(&state, None)
+    }
+
+    pub fn set_seat(&self, project: &str, card: &str, seat: Seat) -> Result<(), String> {
+        let state = self.state();
+        state.card(card)?;
+        state.place(project)?.lock().project.set_seat(&state.cards, card, seat)?;
+        self.save_projects(&state, None)
+    }
+
+    pub fn switch_card(&self, project: &str, card: &str, on: bool) -> Result<(), String> {
+        let state = self.state();
+        state.card(card)?;
+        let place = state.place(project)?;
+        {
+            let mut open = place.lock();
+            open.project.off.retain(|c| c != card);
+            if !on {
+                open.project.off.push(card.into());
+            }
+        }
+        self.save_projects(&state, None)
+    }
+
+    /// Give a card something to do, or all cards that are switched on, with [`EVERYONE`].
+    /// A card that's already working in that chat gets the message as soon as it can.
+    pub fn send(&self, project: &str, to: &str, text: &str, fresh: bool, follow: bool) -> Result<Sent, String> {
         if text.trim().is_empty() {
             return Err("the message is empty".into());
         }
@@ -127,59 +240,97 @@ impl Board {
         if state.closing {
             return Err("it's shutting down".into());
         }
-        let card = state.cards.iter().find(|c| c.name == card).cloned().ok_or_else(|| format!("there's no card called {card}"))?;
-        let place = state.projects.get(project).cloned().ok_or_else(|| format!("there's no project called {project}"))?;
+        let place = state.place(project)?;
         let mut open = place.lock();
-        let asked = What::Asked { text: text.into() };
-        if let Some(active) = &open.running {
-            if active.card != card.name {
-                return Err(format!("{} is working in {project}; only one at a time can change a project", active.card));
-            }
-            if active.stop.is_stopped() {
-                return Err(format!("{} is just stopping; try again in a moment", card.name));
-            }
-            if fresh {
-                return Err(format!("{} is still working; stop it before starting over", card.name));
-            }
-            let run = active.run;
-            let watching = follow.then(|| open.watch(Some(run), None));
-            open.add(run, &card.name, asked).map_err(|e| e.to_string())?;
-            if let Some(active) = &mut open.running {
-                active.inbox.push(text.into());
-            }
-            return Ok(Started { run, joined: true, watching });
+        let member = |c: &Card| Member { card: c.clone(), seat: open.project.seat(c) };
+        let team: Vec<_> = state.cards.iter().filter(|c| !open.project.off.contains(&c.name)).map(member).collect();
+        let everyone = to == EVERYONE;
+        let mut cards = if everyone { team.clone() } else { vec![member(state.card(to)?)] };
+        if cards.is_empty() {
+            return Err("there are no cards here to answer".into());
         }
-        let (run, stop) = (open.log.next_run(), Stop::new());
-        open.running = Some(Active { run, card: card.name.clone(), stop: stop.clone(), inbox: Vec::new() });
-        let watching = follow.then(|| open.watch(Some(run), None));
-        let job = work::Job { place: place.clone(), card: card.clone(), run, ask: text.into(), fresh, stop, paths: self.paths.clone() };
-        let started = open.add(run, &card.name, asked).and_then(|()| thread::Builder::new().name("run".into()).spawn(move || job.run()));
-        if let Err(e) = started {
-            open.end(EndState::Error, "it couldn't start");
-            return Err(format!("it couldn't start: {e}"));
+        if !everyone && open.project.off.contains(&cards[0].card.name) {
+            return Err(format!("{to} is switched off in this project"));
         }
-        Ok(Started { run, joined: false, watching })
+        cards.sort_by_key(|c| !c.seat.has(Role::Lead)); // the lead first, so it's the one that may change things
+        let after = open.log.last_seq();
+        let mut runs = Vec::new();
+        // Before the message itself is stored, or it would look like news to all but the first.
+        let cards: Vec<_> = cards.into_iter().map(|c| (prompt::ask(text, &open.known.news(&c.card.name, everyone)), c)).collect();
+        for (i, (ask, card)) in cards.into_iter().enumerate() {
+            let name = card.card.name.clone();
+            let message = Message { text, ask, repeat: i > 0, fresh, helps: None };
+            let started = start(&self.paths, &place, &mut open, &card, &team, everyone, message);
+            match started {
+                Ok(started) => runs.push(started),
+                Err(why) if everyone => {
+                    let note = What::Note { text: format!("{name} can't answer: {why}") };
+                    open.add(0, &name, true, note).map_err(|e| e.to_string())?;
+                }
+                Err(why) => return Err(why),
+            }
+        }
+        if runs.is_empty() {
+            return Err("no card could answer".into());
+        }
+        let watching = follow.then(|| open.watch(runs.iter().map(|r| r.run).collect(), after));
+        self.signal.raise();
+        Ok(Sent { runs, watching })
     }
 
-    pub fn watch(&self, project: &str, run: Option<RunId>, after: Option<u64>) -> Result<Watching, String> {
-        let place = self.place(project)?;
+    pub fn watch(&self, project: &str, run: Option<RunId>, after: Option<u64>, recent: Option<usize>) -> Result<Watching, String> {
+        let place = self.state().place(project)?;
         let mut open = place.lock();
         if run.is_some_and(|r| r == 0 || r >= open.log.next_run()) {
             return Err("there's no such run".into());
         }
-        Ok(open.watch(run, after))
+        let after = recent.map(|n| open.log.before_latest(n)).or(after).unwrap_or(open.log.last_seq());
+        Ok(open.watch(run.into_iter().collect(), after))
     }
 
-    /// Stored events, for whoever is [`Watching`].
-    pub fn stored(&self, project: &str, after: u64, last: u64, run: Option<RunId>) -> Result<Vec<bobs_proto::Event>, String> {
-        self.place(project)?.lock().log.read(after, last, run, 500).map_err(|e| e.to_string())
+    /// Some of the stored events, for whoever is [`Watching`]. Also returns where to go on, or None at the end.
+    pub fn stored(&self, project: &str, w: &Watching, after: u64) -> Result<(Vec<Event>, Option<u64>), String> {
+        let place = self.state().place(project)?;
+        let one = if let [run] = w.runs[..] { Some(run) } else { None };
+        let mut events = place.lock().log.read(after, w.last, one, 500).map_err(|e| e.to_string())?;
+        let next = events.last().map(|e| e.seq);
+        events.retain(|e| w.runs.is_empty() || w.runs.contains(&e.run));
+        Ok((events, next))
     }
 
-    /// Stop whatever works in this project. Its commands end at once.
-    pub fn stop(&self, project: &str) -> Result<(), String> {
-        let place = self.place(project)?;
-        let stop = place.lock().running.as_ref().map(|a| a.stop.clone()).ok_or("nothing is working there")?;
-        stop.stop();
+    /// Stop a card in its own chat, everything that works for the Everyone chat, or everything in the project.
+    pub fn stop(&self, project: &str, card: Option<&str>) -> Result<(), String> {
+        let place = self.state().place(project)?;
+        let fits = |a: &&Active| card.is_none_or(|c| if c == EVERYONE { a.everyone } else { a.card == c && !a.everyone });
+        let stops: Vec<_> = place.lock().running.iter().filter(fits).map(|a| a.stop.clone()).collect();
+        if stops.is_empty() {
+            return Err("nothing is working there".into());
+        }
+        stops.iter().for_each(Stop::stop); // without the lock, because stopping may have to wait for something
+        Ok(())
+    }
+
+    /// Start a chat over. The old messages stay in the project's event file.
+    pub fn clear(&self, project: &str, card: &str) -> Result<(), String> {
+        let state = self.state();
+        let place = state.place(project)?;
+        let everyone = card == EVERYONE;
+        if !everyone {
+            state.card(card)?;
+        }
+        let mut open = place.lock();
+        if open.running.iter().any(|a| a.everyone == everyone && (everyone || a.card == card)) {
+            return Err("it's still working in this chat; stop it first".into());
+        }
+        let cards: Vec<_> = if everyone { state.cards.iter().map(|c| c.name.as_str()).collect() } else { vec![card] };
+        for card in cards {
+            match fs::remove_file(self.paths.conversation(project, card, everyone)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        open.add(0, card, everyone, What::Cleared).map_err(|e| e.to_string())?;
+        self.signal.raise();
         Ok(())
     }
 
@@ -190,17 +341,94 @@ impl Board {
             state.closing = true;
             state.projects.values().cloned().collect()
         };
-        for place in &places {
-            let stop = place.lock().running.as_ref().map(|a| a.stop.clone());
-            if let Some(stop) = stop {
-                stop.stop();
-            }
-        }
+        let stops: Vec<_> = places.iter().flat_map(|p| p.lock().running.iter().map(|a| a.stop.clone()).collect::<Vec<_>>()).collect();
+        stops.iter().for_each(Stop::stop);
         let end = Instant::now() + Duration::from_secs(10);
-        while places.iter().any(|p| p.running().is_some()) && Instant::now() < end {
+        while places.iter().any(|p| !p.lock().running.is_empty()) && Instant::now() < end {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// A card with what it does in the project.
+#[derive(Clone)]
+pub struct Member {
+    pub card: Card,
+    pub seat: Seat,
+}
+
+pub struct Message<'a> {
+    pub text: &'a str,
+    /// The text with what the card has missed.
+    pub ask: String,
+    pub repeat: bool,
+    pub fresh: bool,
+    /// It's work from the lead: its name, the role it's for and whether it may change the project.
+    pub helps: Option<(String, Role, bool)>,
+}
+
+/// Begin a run, or pass the message on to the one that's there. `team` is who's in the project.
+pub fn start(
+    paths: &Paths,
+    place: &Arc<Place>,
+    open: &mut Open,
+    member: &Member,
+    team: &[Member],
+    everyone: bool,
+    message: Message,
+) -> Result<Started, String> {
+    let card = member.card.clone();
+    let asked =
+        What::Asked { text: message.text.into(), repeat: message.repeat, by: message.helps.as_ref().map(|(lead, ..)| lead.clone()) };
+    if let Some(active) = open.busy(&card.name, everyone) {
+        if active.stop.is_stopped() {
+            return Err(format!("{} is just stopping; try again in a moment", card.name));
+        }
+        if message.fresh {
+            return Err(format!("{} is still working; stop it before starting over", card.name));
+        }
+        active.inbox.push(message.text.into());
+        let run = active.run;
+        open.add(run, &card.name, everyone, asked).map_err(|e| e.to_string())?;
+        return Ok(Started { card: card.name, run, joined: true });
+    }
+    // Only one at a time may change a project. In the Everyone chat only the lead does.
+    let writer = open.running.iter().find(|a| a.changes).map(|a| a.card.clone());
+    let lead = member.seat.has(Role::Lead);
+    let wanted = message.helps.is_none() && (!everyone || lead);
+    // Whoever helps the lead gets that right from it, while the lead waits.
+    let changes = message.helps.as_ref().map_or(wanted && writer.is_none(), |(_, _, lent)| *lent);
+    let helps = message.helps.as_ref().map(|(lead, role, _)| (lead.as_str(), *role));
+    let turn = Turn { about: prompt::about(member, &open.project, team, everyone, changes, helps), ask: message.ask, changes };
+    let helpers = team.iter().filter(|m| lead && m.card.name != card.name).cloned().collect();
+    let (name, run, stop) = (card.name.clone(), open.log.next_run(), Stop::new());
+    open.running.push(Active { run, card: name.clone(), everyone, changes, stop: stop.clone(), inbox: Vec::new() });
+    let job = work::Job {
+        place: place.clone(),
+        project: open.project.clone(),
+        card,
+        run,
+        everyone,
+        turn,
+        fresh: message.fresh,
+        stop,
+        paths: paths.clone(),
+        helpers,
+        worked: Mutex::default(),
+    };
+    let begin = || {
+        open.add(run, &name, everyone, asked)?;
+        if let Some(writer) = writer.filter(|_| wanted) {
+            let text = format!("{writer} is working in this project now, so {name} can only look at it.");
+            open.add(run, &name, everyone, What::Note { text })?;
+        }
+        thread::Builder::new().name("run".into()).spawn(move || job.run())
+    };
+    if let Err(e) = begin() {
+        open.end(run, EndState::Error, "it couldn't start");
+        return Err(format!("it couldn't start: {e}"));
+    }
+    Ok(Started { card: name, run, joined: false })
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
