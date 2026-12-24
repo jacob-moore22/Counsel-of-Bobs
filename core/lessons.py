@@ -21,6 +21,7 @@ _lock = threading.RLock()
 _f = lambda n: os.path.join(S.LESSONS, n)
 today = lambda: time.strftime("%Y-%m-%d")
 clean = lambda t: " ".join(str(t).split())[:300]
+name = lambda t, n=32: re.sub(r"[^a-z0-9_-]+", "-", str(t).lower()).strip("-")[:n]  # of a card or pack; those can have a _ in them
 
 
 def load():
@@ -53,7 +54,7 @@ def add(who, text, pack="any", job=""):
         text = clean(text)
         if not text:
             return
-        who, pack = S.slug(who, 20) or "all", S.slug(pack or "any")
+        who, pack = name(who, 20) or "all", name(pack or "any") or "any"
         os.makedirs(S.LESSONS, exist_ok=True)
         with _lock:
             if any(l.split("\t")[1:] == [who, pack, job, text] for l in S.read(_f("inbox.md")).splitlines()):
@@ -68,13 +69,13 @@ def add(who, text, pack="any", job=""):
 def harvest(who, report, pack, job=""):
     """Collect the LESSON: lines of a report. LESSON(bob): is for bob. Returns how many."""
     found = re.findall(r"(?im)^[\s>*#-]*LESSON(?:\(([a-z0-9_-]+)\))?\s*:\s*(.+)$", report or "")
-    for name, text in found:
-        add(name or who, text, pack, job)
+    for to, text in found:
+        add(to or who, text, pack, job)
     return len(found)
 
 
-def for_card(name, pack):
-    ls = [l for l in load() if (name in l["for"] or "all" in l["for"]) and l["pack"] in (pack, "any")]
+def for_card(card, pack):
+    ls = [l for l in load() if (card in l["for"] or "all" in l["for"]) and l["pack"] in (pack, "any")]
     ls.sort(key=lambda l: -l["seen"])
     return "\n".join(f"- {l['text']}" for l in ls)
 
@@ -151,8 +152,8 @@ def tidy(ask=None):
             text = clean(a.get("text") or "") if isinstance(a, dict) else ""
             if text and not any(l["text"].lower() == text.lower() for l in ls):
                 who = a.get("for") or ["all"]
-                who = [S.slug(w, 20) for w in ([who] if isinstance(who, str) else who)]
-                ls.append({"id": _next_id(ls), "for": ["all"] if "all" in who else who, "pack": S.slug(a.get("pack") or "any"),
+                who = [name(w, 20) or "all" for w in ([who] if isinstance(who, str) else who)]
+                ls.append({"id": _next_id(ls), "for": ["all"] if "all" in who else who, "pack": name(a.get("pack") or "any") or "any",
                            "seen": 1, "last": today(), "text": text})
         cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - STALE_DAYS * 86400))
         for l in [l for l in ls if l["last"] < cutoff]:

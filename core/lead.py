@@ -6,7 +6,7 @@ and a lead can't do anything the engine doesn't allow.
 import json
 import re
 
-from . import board, cards, engine, lessons, nodes, packs, projects, settings as S
+from . import board, cards, engine, lessons, nodes, packet, packs, projects, settings as S
 
 HOW = """You are {name}, the lead of {who}'s AI team. You answer {owner} on the team's message board and turn requests into jobs.
 
@@ -125,18 +125,21 @@ def act(d, asked, chat):
     return out
 
 
-def handle(card, asked, chat, replies=None):
-    """Answer a message as the lead, starting whatever work it asks for. Returns the text to post, or 'PASS'."""
+def handle(card, asked, chat, before, replies=None):
+    """Answer a message as the lead, starting whatever work it asks for. before is what was said in this chat until then.
+    Returns the text to post, or 'PASS'."""
     ask = cards.connector(card["harness"]).ask
     system = HOW.format(name=card["name"].capitalize(), who=S.who(), owner=S.owner(), seats=seats())
     rules = S.read(S.MY_RULES).strip()
     learned = lessons.for_card(card["name"], "any")
+    background = packet.everyone(card) if chat != board.EVERYONE else ""
     prompt = (situation() + (f"\n\n{S.owner()}'s rules:\n{rules}" if rules else "") + (f"\n\nLessons:\n{learned}" if learned else "")
-              + f"\n\nThe last messages in this chat:\n{board.recent(chat, 20)}\n\nThe message to answer:\n{asked}")
+              + (f"\n\n{background}" if background else "") + f"\n\n## The last messages in this chat\n{before or '(none)'}")
     if replies:
         prompt += "\n\nThe others already answered, so don't repeat them:\n" + "\n".join(f"{k}: {v}" for k, v in replies.items())
     if chat == board.EVERYONE:
         prompt += f"\n\nThis is the shared chat. If {S.owner()} didn't ask a question or for work and you have nothing to report, answer with just PASS."
+    prompt += f"\n\nThe message to answer:\n{asked}"  # last, so nothing older reads as part of it
     text = ask(card, system, prompt)
     for attempt in (1, 2):
         say, d = parse(text)

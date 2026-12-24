@@ -6,13 +6,14 @@ none it goes back in the queue, where one of your own cards with the same role c
 import time
 
 from core import cards, nodes, toolloop
-from core.errors import Busy, CardError, ModelOff, Quota, Result
+from core.errors import Busy, CardError, ModelOff, Quota, Result, Stopped
 
 LABEL = "Friends' machines (added with: agents remote add <invite>)"
 SHORT = "remote"
 KIND = "remote"
 PROCESSES = ()
 PATIENCE_SEC = 180  # how long a step waits for its machine before it goes back in the queue
+AGAIN_SEC = 6       # how often it asks meanwhile
 
 
 def found():
@@ -68,7 +69,7 @@ def work(card, step):
             if time.time() - start > PATIENCE_SEC:
                 raise ModelOff(why)
             step.note(f"waiting ({why})")
-            time.sleep(6)
+            time.sleep(AGAIN_SEC)
             nodes.probe(held[0])
 
     try:
@@ -76,6 +77,8 @@ def work(card, step):
                             context=lambda: int(nodes.seen().get(held[0]["name"], {}).get("context") or 16384))
     except (ModelOff, Busy, Quota) as e:
         return Result("LATER", str(e))
+    except Stopped:  # a CardError too, but nothing went wrong
+        raise
     except CardError as e:
         return Result("ERROR", f"{held[0]['name']}: {e}")
     finally:

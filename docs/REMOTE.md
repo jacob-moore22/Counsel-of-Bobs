@@ -9,9 +9,9 @@ Each of you runs your own copy, with your own cards, chats, jobs and subscriptio
 | Sent to a friend's machine | the prompt of a step: instructions, rules, the task, the parts of files the model asked to see, and the work so far |
 | Stays on your computer | your files, commands, chats, cards, keys and subscriptions. The friend's model says what to do, and your computer does it in the sandbox |
 
-- **Their machine sees everything in those prompts.** Every pack and project starts as "my machines only", and you turn on the ones that are OK to share. Your shared chat never goes out; the Remote card's own chat does.
+- **Their machine sees everything in those prompts.** Every pack and project starts as "my machines only", and you turn on the ones that are OK to share. Your chats (including the Everyone chat and individual card chats) aren't added to them; only the Remote card's own chat goes out. What you ask for in a job does go out, and so do its reports, even if they quote a chat.
 - **Only a local model can be shared.** Claude Code, Codex, Antigravity, API keys and OpenRouter can't be turned on for sharing, and the door checks that again each time it's used. Don't put a proxy for a paid account behind a local address: that's the one thing it can't recognize.
-- **Their model's answers become commands on your computer.** On those steps the sandbox also has no internet, no home network, no Downloads, and hides files that usually hold secrets. In a shared project it can still change the project's files, so look at the changes before you run them, and only add friends you trust.
+- **Their model's answers become commands on your computer.** On those steps the sandbox also has no internet, no home network, no Downloads, and hides files that usually hold secrets, and the git settings of every repo in the folder. In a shared project it can still change the project's files, so look at the changes before you run them, and only add friends you trust.
 
 ## Set it up (both of you)
 
@@ -74,7 +74,7 @@ A job goes to friends only if its pack is shared and, when it's in a project, th
 
 - The lead cuts big jobs into parts that can run at the same time, one per free machine. That's where more machines help. One step isn't faster with two machines.
 - A step goes to the fastest free machine with enough context, and stays there. Moving means the next machine reads the whole conversation again.
-- If a machine goes away, the step moves to another one, or comes home to one of your cards, and carries on where it was.
+- If a machine goes away, the step moves to another one, or comes home to one of your cards, and carries on where it was. The other way round it starts over with the files made so far: what one of your own cards saw while working never goes to a friend's machine.
 - A friend's machine gets work after your own free cards. To change that, change the Remote card's priority: `agents set remote priority=5`.
 
 ## Whose turn is it?

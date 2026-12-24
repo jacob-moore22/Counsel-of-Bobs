@@ -36,7 +36,7 @@ def _run(card, which, prompt, cwd, timeout, step=None):
     if not exe:
         raise CardError(f"{parts[0]} isn't installed")
     os.makedirs(cwd, exist_ok=True)
-    f = os.path.join(step.folder if step else S.RUN, f"prompt_{card['name']}.txt")
+    f = cli.own_file(step, f"prompt_{card['name']}.txt")
     S.write(f, prompt, 0o600)
     fill = {"{prompt}": prompt, "{prompt_file}": f, "{folder}": cwd, "{model}": card.get("model", "")}
     args = []
@@ -49,7 +49,11 @@ def _run(card, which, prompt, cwd, timeout, step=None):
                 p = p.replace(k, v)
         args.append(p)
     by_stdin = "{prompt}" not in parts and "{prompt_file}" not in line
-    code, out, err = cli.run([exe] + args, cwd, prompt if by_stdin else "", timeout, step)
+    try:
+        code, out, err = cli.run([exe] + args, cwd, prompt if by_stdin else "", timeout, step)
+    finally:
+        if not step:
+            os.remove(f)
     if code != 0 or not out.strip():
         cli.problem(code, err or out, parts[0])
     return out.strip()

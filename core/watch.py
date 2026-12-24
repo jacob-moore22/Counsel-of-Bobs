@@ -8,13 +8,14 @@ import sys
 import threading
 import time
 
-from . import board, cards, door, engine, lead, lessons, nodes, sandbox, settings as S
+from . import board, cards, door, engine, lead, lessons, nodes, packet, sandbox, settings as S
 from .errors import CardError, Quota
 
 ALIVE = os.path.join(S.RUN, "watcher_alive")
 CHECK = os.path.join(S.RUN, "sandbox_check.json")
 PENDING = os.path.join(S.RUN, "pending.json")  # messages being answered right now, so a restart doesn't lose them
 POLL_SEC = 2
+NODES_SEC = 12  # how often friends' machines are asked how they are
 _lanes = {}
 _plock = threading.Lock()
 
@@ -89,11 +90,11 @@ def answer_card(name, msgs, again=False):
         title = engine.resume(stuck[0][0], text, stuck[0][1])
         if title:
             return board.say(name, card["name"].capitalize(), f"Thanks, carrying on with \"{title}\".")
-    before = board.status(name)
+    had_status, before = board.status(name), board.recent(name, 20, skip=msgs)
     if "lead" in card["roles"]:
         board.report(name, "RUNNING", job="", note="reading your message")
         try:
-            out = lead.handle(card, text, name)
+            out = lead.handle(card, text, name, before)
         except Quota as e:
             cards.rest(name)
             out = f"(I'm out of usage for now: {e})"
@@ -104,8 +105,10 @@ def answer_card(name, msgs, again=False):
         else:
             board.report(name, "IDLE", job="", note="ready")
     else:
-        out = _ask(card, _words(card, CHAT), f"{_status(card)}\n\nThe last messages:\n{board.recent(name, 20)}\n\nAnswer the newest one.")
-        if not before:
+        background = packet.everyone(card)
+        out = _ask(card, _words(card, CHAT), _status(card) + (f"\n\n{background}" if background else "")
+                   + f"\n\n## The last messages in this chat\n{before or '(none)'}\n\nThe message to answer:\n{text}")
+        if not had_status:
             board.report(name, "IDLE", note="ready")
     if not is_pass(out):
         board.say(name, card["name"].capitalize(), out)
@@ -120,10 +123,10 @@ def answer_everyone(msgs, again=False):
     first = cards.lead()
     others = [c for c in cards.load_all() if c["name"] != cards.REMOTE and (not first or c["name"] != first["name"]) and not cards.out_of_usage(c["name"])]
     replies = {}
-    recent = board.recent(board.EVERYONE, 16)
+    before = board.everyone_recent(max_chars=packet.EVERYONE_CHAT_MAX_CHARS, skip=msgs)  # without the others' replies, which the lead gets separately
 
     def one(c):
-        out = _ask(c, _words(c, GROUP), f"{_status(c)}\n\nThe last messages:\n{recent}\n\nAnswer the newest one, or PASS.")
+        out = _ask(c, _words(c, GROUP), f"{_status(c)}\n\nThe last messages:\n{before or '(none)'}\n\nThe message to answer, or PASS:\n{text}")
         if not is_pass(out):
             replies[c["name"].capitalize()] = out
             board.say(board.EVERYONE, c["name"].capitalize(), out)
@@ -138,7 +141,7 @@ def answer_everyone(msgs, again=False):
             board.say(board.EVERYONE, "Board", "Nobody had anything to add. No card has the lead role, so jobs can't be started: agents set <card> roles=lead,worker")
         return
     try:
-        out = lead.handle(first, text, board.EVERYONE, replies)
+        out = lead.handle(first, text, board.EVERYONE, before, replies)
     except Quota as e:
         cards.rest(first["name"])
         out = f"(I'm out of usage for now: {e})"
@@ -191,7 +194,7 @@ def far_lane():
                 nodes.refresh()
         except Exception:
             pass
-        time.sleep(12)
+        time.sleep(NODES_SEC)
 
 
 def code_state():

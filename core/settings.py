@@ -7,6 +7,8 @@ Code and your own things are kept apart:
 
 AGENTS_HOME=/some/folder keeps "your things" somewhere else, which is how the tests run two copies side by side.
 """
+import contextlib
+import fcntl
 import getpass
 import json
 import os
@@ -73,6 +75,16 @@ def read_json(path, default=None):
 
 def write_json(path, value, mode=None):
     write(path, json.dumps(value, indent=1, ensure_ascii=False) + "\n", mode)
+
+
+@contextlib.contextmanager
+def alone(name):
+    """Hold a lock that counts between programs too: the watcher, the dashboard and `agents stop` change the same files.
+    Taking the same one twice in a row waits forever, so don't nest it."""
+    os.makedirs(RUN, exist_ok=True)
+    with open(os.path.join(RUN, name + ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def now_iso(t=None):

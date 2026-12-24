@@ -3,6 +3,9 @@
   PLAN {...}     the lead answers with this JSON
   DO <command>   a step runs these commands, one per answer, then reports
   SAY <text>     goes into the report
+
+pause() holds a request until the test lets it go, so a test can act at an exact moment instead of guessing with sleeps.
+It can also stand in for a friend's machine: it answers /v1/node like the door does.
 """
 import json
 import re
@@ -11,12 +14,41 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def text_of(body):
+    """Everything in a request as one text: the messages and the commands in them."""
+    return "\n".join(str(m.get("content") or "") + "".join(c["function"]["arguments"] for c in m.get("tool_calls") or []) for m in body["messages"])
+
+
+class Pause:
+    def __init__(self, when):
+        self.when, self.reached, self.go = when, threading.Event(), threading.Event()
+
+    def wait(self, seconds=30):
+        if not self.reached.wait(seconds):
+            raise AssertionError(f"waited {seconds}s for the model to get that request")
+
+
 class FakeModel:
+    """verdict: what it says as a reviewer. FIX is said once, then PASS; ALWAYS-FIX never passes."""
+
     def __init__(self, port, model="fake-7b", delay=0.0, context=32768, verdict="PASS"):
         self.port, self.model, self.delay, self.context, self.verdict = port, model, delay, context, verdict
         self.requests = []  # every body it got
+        self.pauses = []
+        self.off = None     # off(body) -> True answers 502, like a server that's gone
         self.server = None
         self.start()
+
+    def pause(self, when=None, after=""):
+        """Hold the first request for which when(its text) is true, or the one that brings back the output of a command.
+        .wait() until it's here, .go.set() to answer it."""
+        p = Pause((lambda body: when(text_of(body))) if when else (lambda body: any(
+            json.loads(c["function"]["arguments"])["command"] == after for m in body["messages"] for c in m.get("tool_calls") or [])))
+        self.pauses.append(p)
+        return p
+
+    def texts(self):
+        return [text_of(b) for b in list(self.requests)]
 
     def start(self):
         me = self
@@ -37,6 +69,8 @@ class FakeModel:
                     self.reply(200, {"data": [{"id": me.model}, {"id": "text-embed"}]})
                 elif self.path == "/api/v0/models":
                     self.reply(200, {"data": [{"id": me.model, "type": "llm", "state": "loaded", "loaded_context_length": me.context}]})
+                elif self.path == "/v1/node":
+                    self.reply(200, {"state": "free", "model": me.model, "context": me.context})
                 else:
                     self.reply(404, {"error": "no"})
 
@@ -44,17 +78,26 @@ class FakeModel:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 me.requests.append(body)
                 time.sleep(me.delay)
+                p = next((p for p in me.pauses if not p.reached.is_set() and p.when(body)), None)
+                if p:
+                    p.reached.set()
+                    p.go.wait(60)
                 try:
-                    self.reply(200, me.answer(body))
+                    if me.off and me.off(body):
+                        self.reply(502, {"error": "gone"})
+                    else:
+                        self.reply(200, me.answer(body))
                 except OSError:
                     pass
 
         ThreadingHTTPServer.allow_reuse_address = True
         self.server = ThreadingHTTPServer(("127.0.0.1", self.port), H)
         self.server.daemon_threads = True
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
     def stop(self):
+        for p in self.pauses:
+            p.go.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -65,9 +108,12 @@ class FakeModel:
         done = sum(m["role"] == "tool" for m in ms)
         text, call = "", None
         if "the lead of" in system:
-            asked = first.split("The message to answer:")[-1]
-            m = re.search(r"PLAN (\{.*\})", asked, re.S)
-            text = m[1] if m else "All steps are finished." if "is finished." in first else "PASS" if "PASS" in first and "?" not in asked else "Hello from the lead."
+            _, chat, asked = first.rpartition("The message to answer:")
+            plan = asked.partition("PLAN ")[2] if chat else ""
+            if plan:  # only the first one: what comes after it isn't part of the message
+                text = plan[:json.JSONDecoder().raw_decode(plan)[1]]
+            else:
+                text = "All steps are finished." if not chat else "PASS" if "PASS" in first and "?" not in asked else "Hello from the lead."
         elif "team's shared chat" in system:
             text = "PASS"
         elif "messaging you on the team's board" in system:
@@ -80,7 +126,7 @@ class FakeModel:
             elif "ASKFIRST" in first and "You're the reviewer" not in first and not any("the answer is" in str(m["content"]) for m in ms if m["role"] == "user"):
                 text = "BLOCKED: which color?"
             elif "You're the reviewer" in first:
-                v = self.verdict if "fix1" not in first and "Fix what the review found" not in first else "PASS"
+                v = "FIX" if self.verdict == "ALWAYS-FIX" else self.verdict if "Fix what the review found" not in first else "PASS"
                 text = f"VERDICT: {v}\nLooked at everything.\nLESSON(bob): always check the totals"
             else:
                 said = " ".join(re.findall(r"(?m)^SAY (.+)$", first))

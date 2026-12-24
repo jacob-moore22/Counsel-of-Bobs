@@ -1,8 +1,8 @@
 """Runs a card's shell commands inside bubblewrap (bwrap), so a job can only touch its own work.
 
   can change    the job's work folder (or the project's folder) and a private home of its own
-  can read      installed programs, the job pack's files, and Downloads if config.json allows it
-  can't see     anything else in your home folder: keys, passwords, browser data, other jobs, the board
+  can read      installed programs, the job pack's files, the Everyone chat (never on a friend's step), and Downloads if config.json allows it
+  can't see     anything else in your home folder: keys, passwords, browser data, other jobs, the rest of the board
   git           a project's git hooks and settings can't be changed
   internet      works, except on steps where a friend's machine runs the model
 
@@ -17,6 +17,7 @@ import shutil
 import site
 import subprocess
 import tempfile
+import time
 
 from . import settings as S
 
@@ -37,6 +38,15 @@ class Box:
         self.downloads = dl if not remote and S.load()["downloads"] == "read" and os.path.isdir(dl) else ""
         for p in [self.work, self.tmp, self.home] + self.write:
             os.makedirs(p, exist_ok=True)
+        self.gits = [] if frozen else self._gits()
+
+    def _gits(self):
+        """Every .git in the work folder, because a project can hold more than one repo."""
+        out = []
+        for top, dirs, files in os.walk(self.work):
+            out += [os.path.join(top, ".git")] if ".git" in dirs + files else []
+            dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "__pycache__")]
+        return out
 
     def note(self):
         """What the model needs to know about where it is."""
@@ -56,12 +66,12 @@ class Box:
             dirs[:] = [d for d in dirs if d not in ("node_modules", ".venv", "__pycache__")]
             for f in files:
                 seen += 1
-                if any(fnmatch.fnmatch(f.lower(), pat) for pat in SECRETS):
+                git = f == "config" and ".git" in os.path.relpath(top, self.work).split("/")  # can hold a token in a remote's address
+                if git or any(fnmatch.fnmatch(f.lower(), pat) for pat in SECRETS):
                     out.append(os.path.join(top, f))
             if seen > 50000:
                 raise RuntimeError("the project has too many files to check for secrets, so it can't run on a friend's machine")
-        cfg = os.path.join(self.work, ".git", "config")  # can hold a token in a remote's address
-        return out + ([cfg] if os.path.isfile(cfg) else [])
+        return out
 
     def argv(self, cwd):
         a = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev",
@@ -88,10 +98,10 @@ class Box:
         a += ["--ro-bind" if self.frozen else "--bind", self.work, self.work]
         for p in self.write:
             a += ["--bind", p, p]
-        git = os.path.join(self.work, ".git")  # a changed hook would run outside the sandbox the next time you use git here
-        for p in [git] if self.remote else [os.path.join(git, "hooks"), os.path.join(git, "config")]:
-            if os.path.exists(p) and not self.frozen:
-                a += ["--ro-bind", p, p]
+        for git in self.gits:  # a changed hook would run outside the sandbox the next time you use git here
+            for p in [git] if self.remote else [os.path.join(git, "hooks"), os.path.join(git, "config")]:
+                if os.path.exists(p):
+                    a += ["--ro-bind", p, p]
         if self.remote:
             for p in self._hide():
                 a += ["--ro-bind", "/dev/null", p]
@@ -103,10 +113,23 @@ class Box:
                 "PATH": f"{HOME}/pyuser/bin:/usr/local/bin:/usr/bin:/bin", "PYTHONPATH": site.getusersitepackages(),
                 "PYTHONUSERBASE": f"{HOME}/pyuser", "PIP_BREAK_SYSTEM_PACKAGES": "1"}  # pip install --user stays in the private home
 
-    def run(self, cmd, timeout, cwd=None):
-        """Run one bash command. Raises subprocess.TimeoutExpired."""
-        return subprocess.run(self.argv(cwd or self.work) + ["bash", "-c", cmd], env=self.env(), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, errors="replace", timeout=timeout)
+    def run(self, cmd, timeout, cwd=None, check=None):
+        """Run one bash command. Raises subprocess.TimeoutExpired. check is called every second and ends the command if it raises."""
+        argv, end = self.argv(cwd or self.work) + ["bash", "-c", cmd], time.monotonic() + timeout
+        with subprocess.Popen(argv, env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace") as p:
+            try:
+                while True:
+                    try:
+                        out, err = p.communicate(timeout=max(.05, min(1, end - time.monotonic())))
+                        return subprocess.CompletedProcess(argv, p.returncode, out, err)
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= end:
+                            raise
+                    if check:
+                        check()
+            except BaseException:
+                p.kill()  # everything in the sandbox goes with it
+                raise
 
     def check(self):
         """'' if commands can run, otherwise what's wrong."""

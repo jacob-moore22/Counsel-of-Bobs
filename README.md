@@ -56,7 +56,7 @@ Pick a card with the arrow keys and press Enter to write to it.
 
 - **To the lead, or to everyone:** ask for work or ask a question. The lead answers, or starts a job and tells you which pack it chose.
 - **To another card:** it answers you itself. If it's stuck on a step, your message is the answer it was waiting for.
-- `/jobs` lists the jobs and `/stop <job>` stops one.
+- `/jobs` lists the jobs and `/stop <job>` stops one, along with the command or program it is running.
 
 | Key | What it does |
 |---|---|
@@ -106,4 +106,4 @@ To update: `git pull`. The watcher restarts itself into the new version once it'
 
 ## Tests
 
-`python3 -m unittest discover tests` runs the whole thing with pretend models, including two people sharing with each other. It takes about six minutes and needs no accounts, graphics card or Tailscale.
+`python3 -m unittest discover tests` runs the whole thing with pretend models, including two people sharing with each other. It takes under a minute and needs no accounts, graphics card or Tailscale.

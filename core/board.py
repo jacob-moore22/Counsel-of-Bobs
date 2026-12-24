@@ -128,23 +128,60 @@ def as_text(msgs):
 
 # ---- chat ----
 
-def say(name, who, text):
-    os.makedirs(S.CHAT, exist_ok=True)
+def _said(who, text):
+    """A message the way the chat file has it, after the time."""
     lines = [l.rstrip() for l in str(text).strip().splitlines()] or [""]
     # A line that starts like a timestamp would look like a new message, so it gets a space in front.
     lines = [lines[0]] + [(" " + l if re.match(r"\d{4}-\d\d-\d\dT", l) else l) for l in lines[1:]]
-    with _lock, open(_path(S.CHAT, name, ".md"), "a", encoding="utf-8") as f:
-        f.write(f"{S.now_iso()} {who}: " + "\n".join(lines) + "\n")
+    return f"{who}: " + "\n".join(lines)
 
 
-def recent(name, n=16):
-    return "\n".join(S.read(_path(S.CHAT, name, ".md")).splitlines()[-n:])
+def say(name, who, text):
+    os.makedirs(S.CHAT, exist_ok=True)
+    path = _path(S.CHAT, name, ".md")
+    with _lock, S.alone("chat"), open(path, "a", encoding="utf-8") as f:
+        f.write(f"{S.now_iso()} {_said(who, text)}\n")
+
+
+def _entries(name, skip=()):
+    """The messages in a chat, oldest first, each whole with its time and sender. skip leaves out messages, as (sender, text)."""
+    out = []
+    for line in S.read(_path(S.CHAT, name, ".md")).splitlines():
+        if out and not re.match(r"\d{4}-\d\d-\d\dT", line):
+            out[-1] += "\n" + line
+        else:
+            out.append(line)
+    for who, text in skip:
+        said = _said(who, text)
+        i = next((i for i in reversed(range(len(out))) if out[i].partition(" ")[2] == said), None)
+        if i is not None:
+            del out[i]
+    return out
+
+
+def recent(name, n=16, skip=()):
+    return "\n".join("\n".join(_entries(name, skip)).splitlines()[-n:])
+
+
+def everyone_recent(n=20, max_chars=2000, skip=()):
+    """The last messages of the Everyone chat for a prompt, oldest first, never more than max_chars in all.
+    Messages stay whole. One that doesn't fit is cut at the end, so its time and sender stay, and a first line says if older ones are missing."""
+    older, cut = "(older messages omitted)", " [...cut]"
+    msgs, out = _entries(EVERYONE, skip), []
+    for m in reversed(msgs[-n:]):
+        room = max_chars - sum(len(x) + 1 for x in out) - (len(older) + 1 if len(out) + 1 < len(msgs) else 0)
+        if len(m) > room:
+            if not out or room > 200:  # a shorter piece isn't worth it, unless it's all there is
+                out.insert(0, m[:max(0, room - len(cut))] + cut)
+            break
+        out.insert(0, m)
+    return "\n".join(([older] if len(out) < len(msgs) else []) + out)
 
 
 def clear(name):
     """Move a chat to the archive and start it empty. Returns the archive file."""
     src, dst = _path(S.CHAT, name, ".md"), _path(os.path.join(S.CHAT, "archive"), name, ".md")
-    with _lock:
+    with _lock, S.alone("chat"):
         text = S.read(src)
         if text.strip():
             os.makedirs(os.path.dirname(dst), exist_ok=True)

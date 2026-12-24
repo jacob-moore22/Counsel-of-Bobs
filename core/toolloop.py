@@ -2,7 +2,8 @@
 output goes back, until the model sends its report.
 
 The conversation is saved in the step's folder after every move. That's what lets a job survive a restart, or carry
-on with another card or another machine from exactly where it was.
+on with another card or another machine from exactly where it was. The one exception: a conversation one of your own cards
+had a part in never goes to a friend's machine, because it can hold chat messages and files. There the step starts over.
 """
 import base64
 import io
@@ -72,6 +73,12 @@ def load_image(path):
     return f"data:image/{kind};base64," + base64.b64encode(raw).decode()
 
 
+def ended(text):
+    """The Result for an answer without a tool call."""
+    text = text.split("</think>")[-1].strip()
+    return Result("BLOCKED" if text.upper().lstrip("*# ").startswith("BLOCKED") else "DONE", text)
+
+
 def run(card, step, call, context=32768, vision=False, limit=120):
     """Work on a step until it ends. call(messages, tools, timeout) gives one answer. Returns a Result.
     context is a number, or a function when it can change on the way (a step that moves to another machine)."""
@@ -83,12 +90,19 @@ def run(card, step, call, context=32768, vision=False, limit=120):
     view = "Look at maps, images and renders yourself with view_image. " if vision else ""
     system = {"role": "system", "content": step.system + "\n\n" + step.box.note() + HOW.format(limit=limit, view=view)}
     path = os.path.join(step.folder, "history.json")
-    hist = S.read_json(path)
-    save = lambda: S.write_json(path, hist)
+    old = S.read_json(path)
+    hist, was_remote = (old.get("messages"), old.get("remote") is True) if isinstance(old, dict) else (old, False)
+    answered = old.get("answer", 0) if isinstance(old, dict) else 0  # the number of the last answer that's already in there
+    save = lambda: S.write_json(path, {"remote": step.remote, "answer": step.answer_no, "messages": hist})
+    if step.remote and hist and not was_remote:
+        step.log("\n[starting over: the saved conversation has things that stay on this computer]")
+        hist, answered = None, 0
     if not isinstance(hist, list) or len(hist) < 2:
         hist = [system, {"role": "user", "content": step.task}]
     else:  # carrying on: this card's own instructions replace whatever the last one had
         hist[0] = system
+        if was_remote and not step.remote:  # back home: this prompt has what the friend's machine wasn't sent
+            hist[1] = {"role": "user", "content": step.task}
         while len(hist) > 2 and hist[-1]["role"] == "assistant" and not hist[-1].get("tool_calls"):
             if (hist[-1].get("content") or "").strip():
                 break
@@ -107,11 +121,10 @@ def run(card, step, call, context=32768, vision=False, limit=120):
         _shrink(hist, room() * 0.6)
         if size(hist) > room() * 0.85:
             return Result("ERROR", f"this step needs about {size(hist):,} tokens of context and the model has {room():,}")
-    if step.answer:
+    if step.answer and step.answer_no != answered:
         hist.append({"role": "user", "content": step.answer})
     elif hist[-1]["role"] == "assistant" and not hist[-1].get("tool_calls"):
-        text = hist[-1]["content"]
-        return Result("BLOCKED" if text.lstrip().upper().startswith("BLOCKED") else "DONE", text)
+        return ended(hist[-1]["content"])
     save()
     seen_images, repeats, empties, cuts, moves = [], {}, 0, 0, 0
     while True:
@@ -119,6 +132,7 @@ def run(card, step, call, context=32768, vision=False, limit=120):
         for text in step.inbox():
             hist.append({"role": "user", "content": f"Message from {S.owner()} while you work (it may change the step):\n{text}"})
             step.log(f"\n**{S.owner()}:** {text}\n")
+            save()  # it's out of the inbox now, so a restart would lose it
         left = step.seconds_left()
         if left < 30:
             save()
@@ -168,8 +182,8 @@ def run(card, step, call, context=32768, vision=False, limit=120):
                 save()
                 continue
             save()
-            if text.upper().lstrip("*# ").startswith("BLOCKED"):
-                return Result("BLOCKED", text)
+            if ended(text).state == "BLOCKED":
+                return ended(text)
             nudged = hist[-2]["role"] == "user" and hist[-2]["content"] == NUDGE
             if not nudged and (len(text) < 200 and moves == 1 or text.endswith(":")):
                 hist.append({"role": "user", "content": NUDGE})
@@ -202,7 +216,7 @@ def run(card, step, call, context=32768, vision=False, limit=120):
                 step.log(f"\n```bash\n{cmd}\n```")
                 repeats[cmd] = repeats.get(cmd, 0) + 1
                 try:
-                    p = step.box.run(cmd, max(10, min(limit, step.seconds_left())))
+                    p = step.box.run(cmd, max(10, min(limit, step.seconds_left())), check=step.check_stop)
                     out = (p.stdout + p.stderr).strip() or f"(no output, exit code {p.returncode})"
                 except subprocess.TimeoutExpired:
                     out = "[stopped: it took too long. Split it into smaller steps or make it faster]"

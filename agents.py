@@ -102,7 +102,8 @@ def set_card(args):
                 c[k] = json.loads(v)
             except ValueError:
                 c[k] = v
-    bad = cards.check(c) or ("priority must be a number" if not isinstance(c.get("priority"), int) else "")
+    bad = cards.check(c) or ("priority must be a number" if not isinstance(c.get("priority"), int) else "") \
+        or ("parallel must be a whole number, 1 or more" if type(c.get("parallel", 1)) is not int or c.get("parallel", 1) < 1 else "")
     if bad:
         fail(bad)
     if c["name"] == cards.REMOTE and "lead" in c["roles"]:

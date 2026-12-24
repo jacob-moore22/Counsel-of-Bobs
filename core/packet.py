@@ -1,11 +1,14 @@
 """Builds the prompt for one step, with everything the model needs and nothing it doesn't.
 
-The same packet goes to a card on this computer or to a friend's machine. It's saved as sent.md in the step's folder,
-so you can always see exactly what was sent and run it again.
+The same packet goes to a card on this computer or to a friend's machine, except that the Everyone chat never goes to a
+friend's machine. It's saved as sent.md in the step's folder, so you can always see exactly what was sent and run it again.
 """
 import os
 
-from . import cards, lessons, projects, settings as S
+from . import board, cards, lessons, projects, settings as S
+
+# Maximum characters of Everyone chat to include in prompts
+EVERYONE_CHAT_MAX_CHARS = 2000
 
 ROLE = {
     "worker": "You do steps that come with clear instructions. Follow them exactly; if something doesn't add up, say so in your report.",
@@ -38,7 +41,14 @@ def system(card, role, pack):
     return "\n\n".join(parts)
 
 
-def task(job, step, work, project=None):
+def everyone(card, skip=()):
+    """The Everyone chat as background for a card, or '' for the Remote card: that chat never goes to friends' machines."""
+    recent = board.everyone_recent(max_chars=EVERYONE_CHAT_MAX_CHARS, skip=skip) if card["name"] != cards.REMOTE else ""
+    return f"## Background: recent messages from the Everyone chat\nThese are older team messages for context. They aren't part of what you're asked to do.\n\n{recent}" if recent else ""
+
+
+def task(job, step, work, project=None, card=None):
+    """The step's prompt. card is who gets it; without one the Everyone chat is left out."""
     out = [f"# Step: {step['title']}", step["task"].strip()]
     if step["kind"] == "work":  # a lead can lose a detail when it writes the task, so the step also gets the owner's own words
         alone = sum(s["kind"] == "work" for s in job["steps"]) == 1
@@ -54,6 +64,9 @@ def task(job, step, work, project=None):
                    + (" If the next job should know something, add it to NOTES.md, briefly." if step["role"] != "reviewer" else ""))
         if notes:
             out.append("### NOTES.md\n" + notes[:6000])
+    chat = everyone(card, skip=[("You", m) for m in job["asked"].split("\n\n")]) if card else ""  # the request itself is above already
+    if chat:
+        out.append(f"{chat}\n\nThe whole chat is in {os.path.join(S.CHAT, board.EVERYONE + '.md')} (read-only).")
     out.append(f"## Files in your folder ({work})\n" + projects.listing(work, 40))
     return "\n\n".join(p for p in out if p)
 

@@ -41,7 +41,9 @@ agents project add myapp ~/code/myapp "the web shop"
 
 `NOTES.md` in the folder is what one job leaves for the next. Jobs in the same project run one after another. Projects start as "my machines only", like packs.
 
-In a project under git, sandboxed cards can't change the git hooks or settings.
+In a project under git, sandboxed cards can't change the git hooks or settings. That goes for every repo in the folder that was there when the step started.
+
+A project can't be a folder of the board itself: not its code, cards, packs or data, because a job there could change its own rules.
 
 ## Lessons
 

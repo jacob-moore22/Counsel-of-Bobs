@@ -24,8 +24,7 @@ def _run(card, prompt, sandbox, cwd, timeout, step=None):
     if not exe:
         raise CardError(found())
     os.makedirs(cwd, exist_ok=True)
-    os.makedirs(S.RUN, exist_ok=True)
-    last = os.path.join(step.folder if step else S.RUN, f"codex_last_{os.getpid()}.txt")
+    last = cli.own_file(step, "codex_last.txt")
     S.write(last, "")
     cmd = [exe, "exec", "--skip-git-repo-check", "--sandbox", sandbox, "-c", 'approval_policy="never"', "--color", "never",
            "-C", cwd, "-o", last]
@@ -34,10 +33,12 @@ def _run(card, prompt, sandbox, cwd, timeout, step=None):
     if card.get("model"):
         cmd += ["-m", card["model"]]
     if card.get("effort"):
-        cmd += ["--effort", card["effort"]]
-    code, out, err = cli.run(cmd + ["-"], cwd, prompt, timeout, step)
-    text = S.read(last).strip()
-    os.remove(last)
+        cmd += ["-c", f'model_reasoning_effort="{card["effort"]}"']  # codex exec has no flag for it
+    try:
+        code, out, err = cli.run(cmd + ["-"], cwd, prompt, timeout, step)
+        text = S.read(last).strip()
+    finally:
+        os.remove(last)
     if code != 0 or not text:
         cli.problem(code, (err or "")[-3000:] + " " + (out or "")[-1000:], "Codex")
     return text

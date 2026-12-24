@@ -42,7 +42,7 @@ def add(name, folder="", about=""):
         rel = os.path.relpath(folder, home)
         if folder in ("/", home) or home.startswith(folder + "/") or (not rel.startswith("..") and rel.startswith(".")):
             raise ValueError("pick the project's own folder, not your home folder, a folder above it or a hidden one")
-        if S.BASE == folder or S.BASE.startswith(folder + "/") or (folder + "/").startswith(S.DATA + "/"):
+        if any((top + "/").startswith(folder + "/") or (folder + "/").startswith(top + "/") for top in (S.BASE, S.CODE)):
             raise ValueError("that folder holds the agents themselves, so a job there could change its own rules")
     else:
         folder = os.path.join(S.PROJECTS, name)

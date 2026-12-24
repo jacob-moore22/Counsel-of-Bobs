@@ -59,7 +59,7 @@ def work(card, step):
     if not step.again:
         S.write(notes, "")
     S.write(os.path.join(step.folder, "task.md"), step.system + "\n\n" + cli.full_task(step))
-    folders = {"read_file": [step.work, step.folder], "write_file": [where] if step.frozen else [step.work]}
+    folders = {"read_file": [step.work, step.folder] + step.box.read, "write_file": [where] if step.frozen else [step.work]}
     idle = 0
     while step.seconds_left() > 60:
         before = S.read(notes)

@@ -20,6 +20,8 @@ from .sandbox import Box
 
 ACTIVE = ("RUNNING", "BLOCKED")
 MAX_STEPS = 24
+RETRY_SEC = 5   # before a step that didn't work out is tried again
+REST_SEC = 120  # before a card whose model was off or busy gets the same step again
 _lock = threading.RLock()
 _lanes = {}    # "job/step" -> thread
 _beats = {}    # card -> last time its status was refreshed
@@ -51,7 +53,7 @@ def all_jobs(active=False):
         j = get(i) if re.fullmatch(r"[a-z0-9-]{1,60}", i) else None
         if j and (not active or j["state"] in ACTIVE):
             out.append(j)
-    return sorted(out, key=lambda j: j["created"])
+    return sorted(out, key=lambda j: (j["created"], j.get("at", 0)))  # created is in whole seconds
 
 
 def _save(job):
@@ -60,7 +62,7 @@ def _save(job):
 
 def _edit(jid, fn):
     """Change a job under the lock, from what's on disk now. fn gets the job."""
-    with _lock:
+    with _lock, S.alone("jobs"):
         job = get(jid)
         fn(job)
         _save(job)
@@ -69,6 +71,11 @@ def _edit(jid, fn):
 
 def _set(jid, sid, **changes):
     return _edit(jid, lambda j: next(s for s in j["steps"] if s["id"] == sid).update(changes))
+
+
+def _stuck(jid, why):
+    """The job waits for the owner, unless it was stopped a moment ago."""
+    _edit(jid, lambda j: j.update(state="BLOCKED", note=why) if j["state"] in ACTIVE else None)
 
 
 def step_of(job, sid):
@@ -157,7 +164,7 @@ def create(plan, asked, chat="everyone"):
             n += 1
             jid = f"{base}-{n}"
         job = {"id": jid, "title": title, "pack": plan.get("pack") or "general", "project": plan.get("project") or "", "asked": asked, "chat": chat,
-               "state": "RUNNING", "created": S.now_iso(), "ended": "", "note": "", "fixes": 0,
+               "state": "RUNNING", "created": S.now_iso(), "at": time.time(), "ended": "", "note": "", "fixes": 0,
                "steps": [{"id": s["id"], "title": s["title"], "role": s["role"], "task": s["task"], "needs": s["needs"], "kind": "work",
                           "state": "TODO", "card": "", "node": "", "tries": 0, "avoid": [], "report": ""} for s in plan["steps"]]}
         os.makedirs(os.path.join(folder(jid), "work"))
@@ -185,18 +192,19 @@ class StepRun:
         self.pack = packs.get(job["pack"])
         self.work = work_folder(job)
         self.node = step.get("node", "")
-        self.answer = step.get("answer", "")
+        self.answer, self.answer_no = step.get("answer", ""), step.get("answers", 0)
         self.again = os.path.exists(os.path.join(self.folder, "sent.md"))
         self.frozen = step["kind"] == "review"  # a reviewer can look at the work but not change it
         self.end = time.time() + float(S.load()["max_step_minutes"]) * 60
         self.remote = card["name"] == cards.REMOTE
         self.check_private()
         scratch = os.path.join(self.folder, "scratch") if self.frozen else ""
-        self.box = Box(card["name"], self.work, os.path.join(folder(job["id"]), "tmp"), read=[self.pack["files"]], write=[scratch] if scratch else [],
+        read = [self.pack["files"]] + ([] if self.remote else [os.path.join(S.CHAT, board.EVERYONE + ".md")])
+        self.box = Box(card["name"], self.work, os.path.join(folder(job["id"]), "tmp"), read=read, write=[scratch] if scratch else [],
                        remote=self.remote, network=self.pack["network"], frozen=self.frozen)
         self.system = packet.system(card, step["role"], self.pack)
         text = packet.review_task(job, self.work, self.pack, scratch) if self.frozen else step["task"]
-        self.task = packet.task(job, {**step, "task": text}, self.work, projects.get(job["project"]) if job.get("project") else None)
+        self.task = packet.task(job, {**step, "task": text}, self.work, projects.get(job["project"]) if job.get("project") else None, card)
         self.need = packet.need(self.pack, self.system + self.task)
         packet.record(self.folder, card, self.node, self.system, self.task)
 
@@ -239,7 +247,7 @@ class StepRun:
     def check_stop(self):
         self.check_private()
         ev = _events.get(self.job["id"])
-        if ev and ev.is_set():
+        if ev and ev.is_set() or (get(self.job["id"]) or {}).get("state") == "STOPPED":  # `agents stop` runs in another process
             raise Stopped("stopped")
 
     def count(self, usage):
@@ -257,7 +265,7 @@ class StepRun:
 
 def _busy(name):
     """How many steps a card is on right now."""
-    return sum(1 for k, t in _lanes.items() if t.is_alive() and t.card == name)
+    return sum(1 for t in list(_lanes.values()) if t.is_alive() and t.card == name)  # a copy: tick() changes it meanwhile
 
 
 def _room(card, need):
@@ -270,7 +278,7 @@ def candidates(job, step):
     """Cards that may take this step, best first: right role, allowed, not resting. A missing role is filled by whoever there is."""
     skip = {n for n, t in (step.get("resting") or {}).items() if t > time.time()} | set(step.get("avoid", []))
     everyone = [c for c in cards.load_all() if not cards.out_of_usage(c["name"]) and c["name"] not in skip]
-    if home_only(job):
+    if home_only(job) or step.get("answer") and step["card"] != cards.REMOTE:  # an answer from a local card's chat stays home too
         everyone = [c for c in everyone if c["name"] != cards.REMOTE]
     if step["kind"] == "review":
         did = {s["card"] for s in job["steps"] if s["kind"] == "work"}
@@ -328,6 +336,8 @@ def tick():
 def _waiting(job, step):
     """Say why a step isn't starting, once, when it's something the owner can fix."""
     can = candidates(job, step)
+    if not can and any(t > time.time() for t in (step.get("resting") or {}).values()):
+        return  # it's tried again soon, and the note already says what went wrong
     if can:
         why = "waiting for a free card"
     elif not cards.load_all():
@@ -348,6 +358,7 @@ def _run(jid, sid, card):
     run = None
     try:
         run = StepRun(job, step, card)
+        run.check_stop()
         run.note("starting")
         r = cards.connector(card["harness"]).work(card, run)
     except Stopped:
@@ -363,8 +374,7 @@ def _run(jid, sid, card):
     try:
         _ended(jid, sid, card, r, run)
     except Exception as e:
-        why = f"{e.__class__.__name__}: {e}"
-        _edit(jid, lambda j: j.update(state="BLOCKED", note=why))
+        _stuck(jid, f"{e.__class__.__name__}: {e}")
     finally:
         if _busy(card["name"]) <= 1:  # this thread still counts
             blocked = r.state == "BLOCKED"
@@ -389,7 +399,7 @@ def _ended(jid, sid, card, r, run):
         _next(jid)
     elif r.state == "BLOCKED":
         _set(jid, sid, state="BLOCKED", report=r.text, answer="")
-        _edit(jid, lambda j: j.update(state="BLOCKED", note=f"{step['title']}: {r.text[:200]}"))
+        _stuck(jid, f"{step['title']}: {r.text[:200]}")
         board.say(job["chat"], card["name"].capitalize(), f"I'm stuck on \"{step['title']}\" ({job['title']}). {re.sub(r'^[*# ]*BLOCKED:?[* ]*', '', r.text, flags=re.I)}\n"
                   f"Answer in {'my' if card['name'] != cards.REMOTE else 'the Remote'} chat and I'll carry on.")
     elif r.state == "QUOTA":
@@ -398,16 +408,16 @@ def _ended(jid, sid, card, r, run):
         board.say(job["chat"], "Board", f"{card['name'].capitalize()} is out of usage, so \"{step['title']}\" goes to the next card with that role. I'll try {card['name'].capitalize()} again in an hour.")
     elif r.state == "LATER":
         # Give the other cards with this role a go; this one is asked again in two minutes.
-        _set(jid, sid, state="TODO", after=time.time() + 5, wait="", resting={**(step.get("resting") or {}), card["name"]: time.time() + 120})
+        _set(jid, sid, state="TODO", after=time.time() + RETRY_SEC, wait="", resting={**(step.get("resting") or {}), card["name"]: time.time() + REST_SEC})
         _edit(jid, lambda j: j.update(note=f"{step['title']}: {r.text[:200]}"))
     else:  # ERROR: one more try, on another card if there is one
         tries = step["tries"] + 1
         others = [c for c in candidates(job, step) if c["name"] != card["name"]]
         if tries < 3 and (others or tries < 2):
-            _set(jid, sid, state="TODO", tries=tries, avoid=step.get("avoid", []) + ([card["name"]] if others else []), after=time.time() + 5)
+            _set(jid, sid, state="TODO", tries=tries, avoid=step.get("avoid", []) + ([card["name"]] if others else []), after=time.time() + RETRY_SEC)
         else:
             _set(jid, sid, state="BLOCKED", tries=0, avoid=[], report=r.text)
-            _edit(jid, lambda j: j.update(state="BLOCKED", note=f"{step['title']}: {r.text[:200]}"))
+            _stuck(jid, f"{step['title']}: {r.text[:200]}")
             board.say(job["chat"], "Board", f"\"{step['title']}\" ({job['title']}) failed on {name}: {r.text[:300]}\nFix it and send {card['name'].capitalize()} a message to try again, or send /stop {jid}.")
 
 
@@ -420,7 +430,7 @@ def resume(jid, text="", sid=""):
             return
         for s in j["steps"]:
             if s["state"] == "BLOCKED" and (not sid or s["id"] == sid):
-                s.update(state="TODO", answer=text, after=0, wait="", avoid=[])
+                s.update(state="TODO", answer=text, answers=s.get("answers", 0) + 1, after=0, wait="", avoid=[])
                 out.append(s["title"])
         if out and not any(s["state"] == "BLOCKED" for s in j["steps"]):
             j.update(state="RUNNING", note="")
@@ -453,6 +463,8 @@ def _verdict(text):
 
 
 def _new_step(j, sid, title, role, task, kind):
+    while any(s["id"] == sid for s in j["steps"]):  # the lead can have a step called review1 or fix1 too
+        sid += "-b"
     j["steps"].append({"id": sid, "title": title, "role": role, "task": task, "needs": [], "kind": kind, "state": "TODO", "card": "", "node": "",
                        "tries": 0, "avoid": [], "report": ""})
 

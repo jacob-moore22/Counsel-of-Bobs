@@ -10,6 +10,7 @@ import time
 from . import settings as S
 
 HOLD_SEC = 25  # how long after your last request friends wait, so they don't slip in between two steps of your job
+KEEP_SEC = 8   # how often that's renewed during one long answer
 _FILE = os.path.join(S.RUN, "owner_busy")
 
 
@@ -31,7 +32,7 @@ class Holding:
             threading.Thread(target=self._keep, daemon=True).start()
 
     def _keep(self):
-        while not self.done.wait(8):
+        while not self.done.wait(KEEP_SEC):
             owner_uses_it()
 
     def __exit__(self, *a):
