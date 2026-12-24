@@ -146,3 +146,17 @@ fn the_project_and_our_own_files_must_be_apart() {
     assert!(Sandbox::new(&project, &project.join("inside"), Rules::default()).is_err());
     assert!(Sandbox::new(&project, &temp.0, Rules::default()).is_err());
 }
+
+#[test]
+fn more_folders_show_and_only_change_if_allowed() {
+    let temp = Temp::new();
+    for name in ["skills", "drop", "hidden"] {
+        fs::create_dir(temp.0.join(name)).unwrap();
+        fs::write(temp.0.join(name).join("x"), name).unwrap();
+    }
+    let sandbox = temp.sandbox().with(&temp.0.join("skills"), false).with(&temp.0.join("drop"), true).with(&temp.0.join("gone"), false);
+    let script = "cd \"$PWD/..\"; cat skills/x drop/x; cat hidden/x || echo no; echo new > drop/y; echo new > skills/y || echo refused";
+    let text = sh(&sandbox, script, LIMITS).text();
+    assert!(text.starts_with("skillsdrop") && text.contains("no\n") && text.contains("refused"), "{text}");
+    assert!(temp.0.join("drop/y").exists() && !temp.0.join("skills/y").exists());
+}

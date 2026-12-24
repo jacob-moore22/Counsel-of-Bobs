@@ -1,12 +1,13 @@
-use crate::board::Member;
+use crate::board::{Home, Member};
 use crate::hand;
 use crate::place::Place;
 use bobs_agents::{Claude, Codex, End, Host, NativeLoop, Settings, Turn};
 use bobs_models::{Message, OpenAiServer};
-use bobs_proto::{Card, CardKind, EndState, ModelServer, Project, RunId, Stop, What};
+use bobs_proto::{Card, CardKind, EndState, ModelServer, Project, RunId, Stop, What, printable};
 use bobs_sandbox::{Rules, Sandbox};
-use bobs_store::{Paths, read_json, write_json};
+use bobs_store::{make_dir, read_json, write_json};
 use std::collections::BTreeSet;
+use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,9 @@ pub struct Job {
     pub turn: Turn,
     pub fresh: bool,
     pub stop: Stop,
-    pub paths: Paths,
+    pub home: Arc<Home>,
+    /// Skills it can use that only this project has.
+    pub skills: Vec<PathBuf>,
     /// Who it can hand work to. Only the lead has any.
     pub helpers: Vec<Member>,
     /// Who has changed things for the lead in this run, so someone else reviews it if possible.
@@ -36,12 +39,25 @@ pub struct Job {
 
 impl Job {
     pub fn run(mut self) {
-        let mut rounds = 0;
+        let (mut rounds, mut kept) = (0, None);
+        self.prepare_skills();
         loop {
             // Whatever goes wrong, the run must end, or the project would stay busy for ever.
             let mut end = catch_unwind(AssertUnwindSafe(|| self.once()))
                 .unwrap_or_else(|_| Err(MISTAKE.into()))
                 .unwrap_or_else(|why| End { state: EndState::Error, text: why });
+            // The report is what it said before it had to correct a skill.
+            let again = kept.is_some();
+            if let Some(text) = kept.take().filter(|_| end.state == EndState::Done) {
+                end.text = text;
+            }
+            let bad = catch_unwind(AssertUnwindSafe(|| self.take_skills(again))).unwrap_or_default();
+            if !bad.is_empty() && !again && end.state == EndState::Done && !self.stop.is_stopped() {
+                self.turn.ask = format!("{bad}Correct that in the same place, and then just say what you corrected.");
+                self.fresh = false;
+                kept = Some(end.text);
+                continue;
+            }
             let hands = if self.helpers.is_empty() || end.state != EndState::Done { Vec::new() } else { hand::read(&end.text) };
             if !hands.is_empty() && !self.stop.is_stopped() {
                 rounds += 1;
@@ -79,7 +95,7 @@ impl Job {
     }
 
     fn once(&self) -> Result<End, String> {
-        let file = self.paths.conversation(&self.project.name, &self.card.name, self.everyone);
+        let file = self.home.paths.conversation(&self.project.name, &self.card.name, self.everyone);
         let host = Recorder { job: self, file };
         let folder = Path::new(&self.project.folder);
         if !folder.is_dir() {
@@ -101,7 +117,7 @@ impl Job {
         let conversation: Vec<Message> =
             if self.fresh { Vec::new() } else { read_json(&host.file).map_err(|e| e.to_string())?.unwrap_or_default() };
         let model = OpenAiServer::new(server).map_err(|e| e.to_string())?;
-        let private = self.paths.sandbox_home(&self.project.name, &self.card.name, self.everyone);
+        let private = self.home.paths.sandbox_home(&self.project.name, &self.card.name, self.everyone);
         let rules = Rules { frozen: !self.turn.changes, ..Rules::default() };
         let sandbox = Sandbox::new(folder, &private, rules).map_err(|e| format!("the sandbox can't start: {e}"))?;
         let settings = Settings {
@@ -111,6 +127,13 @@ impl Job {
             run_time: TIME,
             ..Settings::default()
         };
+        let mut sandbox = sandbox.with(&self.home.skills.approved(), false);
+        for path in &self.skills {
+            sandbox = sandbox.with(path, false);
+        }
+        if let Some(new) = &self.turn.new_skills {
+            sandbox = sandbox.with(new, true);
+        }
         let end = NativeLoop { model: &model, sandbox: &sandbox, settings }.run(&self.turn, conversation, host, &self.stop);
         if self.turn.changes {
             match sandbox.new_git_folders() {
@@ -126,6 +149,52 @@ impl Job {
 }
 
 impl Job {
+    fn prepare_skills(&self) {
+        match self.home.skills.mend() {
+            Ok(bad) if bad.is_empty() => {}
+            Ok(bad) => self.note(format!("Something had changed the shared skill {}. The approved version is back.", bad.join(", "))),
+            Err(e) => self.note(format!("Couldn't check the shared skills: {e}")),
+        }
+        if let Some(new) = &self.turn.new_skills {
+            // What a crash left behind isn't this agent's.
+            let _ = bobs_skills::remove(new);
+            if let Err(e) = make_dir(new) {
+                self.note(format!("It can't make skills now: {e}"));
+            }
+        }
+    }
+
+    /// Have the skills it made wait for the owner. Returns what's wrong with the others, which stay where they are
+    /// so it can correct them, unless this is the `last` chance.
+    fn take_skills(&self, last: bool) -> String {
+        let Some(new) = &self.turn.new_skills else { return String::new() };
+        let mut bad = String::new();
+        for entry in fs::read_dir(new).into_iter().flatten().flatten().take(20) {
+            let (folder, name) = (entry.path(), printable(&entry.file_name().to_string_lossy()));
+            // Codex's sandbox makes hidden folders of its own there.
+            if name.starts_with('.') || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            match self.home.skills.propose(&folder, &self.card.name, Some(&self.project.name)) {
+                Ok(id) => {
+                    if id.is_some() {
+                        self.note(format!(
+                            "{} made the skill {name}. It works in this project now. Press s to read and share it.",
+                            self.card.name
+                        ));
+                    }
+                }
+                Err(why) if last => self.note(format!("The skill {name} wasn't kept: {why}.")),
+                Err(why) => {
+                    bad += &format!("Your new skill in {} can't be used: {why}.\n", folder.display());
+                    continue;
+                }
+            }
+            let _ = bobs_skills::remove(&folder);
+        }
+        bad
+    }
+
     /// An agent whose work can't be recorded shouldn't be working.
     fn give_up(&self, what: &str, why: &std::io::Error) {
         eprintln!("run {} of {} stopped: couldn't store {what}: {why}", self.run, self.project.name);

@@ -3,7 +3,7 @@
 use crate::claude::{shorten, text};
 use crate::program::{Finish, find, run};
 use crate::{End, Host, RULES, Turn};
-use bobs_proto::json::Value;
+use bobs_proto::json::{self, Value};
 use bobs_proto::{EndState, Stop, Subscription, What};
 use std::path::Path;
 use std::process::Command;
@@ -36,6 +36,10 @@ impl Codex<'_> {
         }
         let sandbox = if turn.changes { "workspace-write" } else { "read-only" };
         command.args(["--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "-c", &format!("sandbox_mode=\"{sandbox}\"")]);
+        if let Some(folder) = turn.new_skills.as_ref().filter(|_| turn.changes) {
+            let quoted = json::to_string(&folder.display().to_string()).map_err(|e| e.to_string())?;
+            command.args(["-c", &format!("sandbox_workspace_write.writable_roots=[{quoted}]")]);
+        }
         if let Some(model) = &self.settings.model {
             command.args(["-m", model]);
         }

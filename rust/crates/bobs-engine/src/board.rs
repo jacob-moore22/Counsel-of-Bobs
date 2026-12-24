@@ -6,6 +6,7 @@ use bobs_proto::{
     Card, CardKind, CardState, EVERYONE, EndState, Event, Offered, Overview, Project, Role, RunId, Running, Seat, Started, Stop, What,
     valid_name,
 };
+use bobs_skills::Library;
 use bobs_store::{Paths, make_dir, read_json, write_json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,8 +16,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Where everything is kept, for the board and all its runs.
+pub struct Home {
+    pub paths: Paths,
+    pub skills: Library,
+}
+
 pub struct Board {
-    paths: Paths,
+    pub home: Arc<Home>,
     state: Mutex<State>,
     /// Raised when the overview changes.
     pub signal: Arc<Signal>,
@@ -59,7 +66,8 @@ impl Board {
             }
             projects.insert(project.name.clone(), Arc::new(Place::open(project, &paths, signal.clone())?));
         }
-        Ok(Board { paths, state: Mutex::new(State { cards, up: BTreeMap::new(), projects, closing: false }), signal })
+        let home = Arc::new(Home { skills: Library::open(&paths)?, paths });
+        Ok(Board { home, state: Mutex::new(State { cards, up: BTreeMap::new(), projects, closing: false }), signal })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -69,9 +77,19 @@ impl Board {
     pub fn overview(&self) -> Overview {
         let state = self.state();
         Overview {
+            daemon: std::process::id(),
+            skills: self.home.skills.all(),
             projects: state.projects.values().map(|p| p.lock().state()).collect(),
             cards: state.cards.iter().map(|c| CardState { card: c.clone(), up: state.up.get(&c.name).copied() }).collect(),
         }
+    }
+
+    /// See what's new in the shared skills folder.
+    pub fn check_skills(&self) -> Result<(), String> {
+        if self.home.skills.refresh()? {
+            self.signal.raise();
+        }
+        Ok(())
     }
 
     pub fn running(&self) -> Vec<Running> {
@@ -104,14 +122,14 @@ impl Board {
     fn save_projects(&self, state: &State, extra: Option<&Project>) -> Result<(), String> {
         let mut all: Vec<_> = state.projects.values().map(|p| p.lock().project.clone()).collect();
         all.extend(extra.cloned());
-        write_json(&self.paths.projects(), &all).map_err(|e| e.to_string())?;
+        write_json(&self.home.paths.projects(), &all).map_err(|e| e.to_string())?;
         self.signal.raise();
         Ok(())
     }
 
     /// Store a changed list of cards, and use it only if that worked.
     fn set_cards(&self, state: &mut State, cards: Vec<Card>) -> Result<(), String> {
-        write_json(&self.paths.cards(), &cards).map_err(|e| e.to_string())?;
+        write_json(&self.home.paths.cards(), &cards).map_err(|e| e.to_string())?;
         state.cards = cards;
         self.signal.raise();
         Ok(())
@@ -135,7 +153,7 @@ impl Board {
             return Err(format!("{} isn't a folder", folder.display()));
         }
         // Agents can change everything in a project, so it must not hold our own files or your whole home folder.
-        let ours = [&self.paths.config, &self.paths.data, &self.paths.run].into_iter().filter_map(|p| p.canonicalize().ok());
+        let ours = [&self.home.paths.config, &self.home.paths.data, &self.home.paths.run].into_iter().filter_map(|p| p.canonicalize().ok());
         for p in ours {
             if overlap(&p, &folder) {
                 return Err(format!("{} holds this program's own files, so it can't be a project", folder.display()));
@@ -151,7 +169,7 @@ impl Board {
                 return Err(format!("that folder overlaps with the project {}", other.name));
             }
         }
-        let place = Place::open(project.clone(), &self.paths, self.signal.clone()).map_err(|e| e.to_string())?;
+        let place = Place::open(project.clone(), &self.home.paths, self.signal.clone()).map_err(|e| e.to_string())?;
         self.save_projects(&state, Some(&project))?;
         state.projects.insert(project.name, Arc::new(place));
         Ok(())
@@ -229,6 +247,33 @@ impl Board {
         self.save_projects(&state, None)
     }
 
+    pub fn switch_skills(&self, project: &str, names: &[String], on: bool) -> Result<(), String> {
+        let all = self.home.skills.all();
+        if let Some(name) = names.iter().find(|n| !all.iter().any(|s| s.name == **n)) {
+            return Err(format!("there's no skill {name}"));
+        }
+        let state = self.state();
+        {
+            let place = state.place(project)?;
+            let off = &mut place.lock().project.skills_off;
+            off.retain(|s| !names.contains(s));
+            if !on {
+                off.extend_from_slice(names);
+                off.sort();
+                off.dedup();
+            }
+        }
+        self.save_projects(&state, None)
+    }
+
+    pub fn remove_skill(&self, name: &str) -> Result<(), String> {
+        self.home.skills.remove(name)?;
+        let state = self.state();
+        // A later skill with the same name starts afresh.
+        state.projects.values().for_each(|p| p.lock().project.skills_off.retain(|s| s != name));
+        self.save_projects(&state, None)
+    }
+
     /// Give a card something to do, or all cards that are switched on, with [`EVERYONE`].
     /// A card that's already working in that chat gets the message as soon as it can.
     pub fn send(&self, project: &str, to: &str, text: &str, fresh: bool, follow: bool) -> Result<Sent, String> {
@@ -260,7 +305,7 @@ impl Board {
         for (i, (ask, card)) in cards.into_iter().enumerate() {
             let name = card.card.name.clone();
             let message = Message { text, ask, repeat: i > 0, fresh, helps: None };
-            let started = start(&self.paths, &place, &mut open, &card, &team, everyone, message);
+            let started = start(&self.home, &place, &mut open, &card, &team, everyone, message);
             match started {
                 Ok(started) => runs.push(started),
                 Err(why) if everyone => {
@@ -324,7 +369,7 @@ impl Board {
         }
         let cards: Vec<_> = if everyone { state.cards.iter().map(|c| c.name.as_str()).collect() } else { vec![card] };
         for card in cards {
-            match fs::remove_file(self.paths.conversation(project, card, everyone)) {
+            match fs::remove_file(self.home.paths.conversation(project, card, everyone)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
                 _ => {}
             }
@@ -369,7 +414,7 @@ pub struct Message<'a> {
 
 /// Begin a run, or pass the message on to the one that's there. `team` is who's in the project.
 pub fn start(
-    paths: &Paths,
+    home: &Arc<Home>,
     place: &Arc<Place>,
     open: &mut Open,
     member: &Member,
@@ -380,6 +425,11 @@ pub fn start(
     let card = member.card.clone();
     let asked =
         What::Asked { text: message.text.into(), repeat: message.repeat, by: message.helps.as_ref().map(|(lead, ..)| lead.clone()) };
+    let all = home.skills.usable(&open.project.name);
+    let off = &open.project.skills_off;
+    let usable: Vec<_> = all.iter().filter(|u| !off.contains(&u.name)).cloned().collect();
+    // You can name one that's switched off. The lead can't.
+    let named = prompt::named(message.text, if message.helps.is_none() { &all } else { &usable });
     if let Some(active) = open.busy(&card.name, everyone) {
         if active.stop.is_stopped() {
             return Err(format!("{} is just stopping; try again in a moment", card.name));
@@ -387,7 +437,7 @@ pub fn start(
         if message.fresh {
             return Err(format!("{} is still working; stop it before starting over", card.name));
         }
-        active.inbox.push(message.text.into());
+        active.inbox.push(format!("{}{named}", message.text));
         let run = active.run;
         open.add(run, &card.name, everyone, asked).map_err(|e| e.to_string())?;
         return Ok(Started { card: card.name, run, joined: true });
@@ -399,7 +449,16 @@ pub fn start(
     // Whoever helps the lead gets that right from it, while the lead waits.
     let changes = message.helps.as_ref().map_or(wanted && writer.is_none(), |(_, _, lent)| *lent);
     let helps = message.helps.as_ref().map(|(lead, role, _)| (lead.as_str(), *role));
-    let turn = Turn { about: prompt::about(member, &open.project, team, everyone, changes, helps), ask: message.ask, changes };
+    let new_skills = changes.then(|| home.paths.new_skills(&open.project.name));
+    let about = prompt::about(member, &open.project, team, everyone, changes, helps);
+    let turn = Turn {
+        about: about + &prompt::skills(&usable, &home.skills.approved(), new_skills.as_deref()),
+        ask: message.ask + &if named.is_empty() && (!everyone || lead) { prompt::remind(&usable) } else { named },
+        changes,
+        skills: Some(home.skills.approved()),
+        new_skills,
+    };
+    let skills = all.into_iter().map(|u| u.path).filter(|p| !p.starts_with(home.skills.approved())).collect();
     let helpers = team.iter().filter(|m| lead && m.card.name != card.name).cloned().collect();
     let (name, run, stop) = (card.name.clone(), open.log.next_run(), Stop::new());
     open.running.push(Active { run, card: name.clone(), everyone, changes, stop: stop.clone(), inbox: Vec::new() });
@@ -412,8 +471,9 @@ pub fn start(
         turn,
         fresh: message.fresh,
         stop,
-        paths: paths.clone(),
+        home: home.clone(),
         helpers,
+        skills,
         worked: Mutex::default(),
     };
     let begin = || {

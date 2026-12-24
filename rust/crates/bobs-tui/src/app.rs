@@ -3,6 +3,7 @@
 use crate::browse::Browser;
 use crate::keys::Key;
 use crate::model::Model;
+use crate::skills::Skills;
 use crate::system::Stats;
 use bobs_proto::{
     Card, CardKind, CardState, EVERYONE, Event, Found, ModelServer, Offered, Overview, Project, ProjectState, Reply, Request, Role, Seat,
@@ -55,6 +56,10 @@ pub enum Purpose {
     Found,
     /// Show this project once it's added.
     Show(String),
+    /// List the skills in this place, or the installed ones.
+    SkillOffers(Option<String>),
+    /// Show a skill.
+    Skill,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +70,8 @@ pub enum Typing {
     Card,
     /// The same, but the server didn't say how much context the model has.
     Context,
+    /// A folder or git address with skills.
+    Skills,
 }
 
 /// A line that's being typed at the bottom.
@@ -148,6 +155,9 @@ pub struct App {
     pub picker: Option<Picker>,
     pub roles: Option<Roles>,
     pub browser: Option<Browser>,
+    pub skills: Option<Skills>,
+    /// The open project is new, so its skills are chosen after its agents.
+    starting: bool,
     flash: Option<(String, bool, u64)>,
     opened: u64,
 }
@@ -175,6 +185,8 @@ impl App {
             picker: None,
             roles: None,
             browser: None,
+            skills: None,
+            starting: false,
             flash: None,
             opened: 0,
         }
@@ -221,7 +233,7 @@ impl App {
         self.flash.as_ref().filter(|(_, _, until)| self.now < *until).map(|(text, good, _)| (text.as_str(), *good))
     }
 
-    fn say(&mut self, text: impl Into<String>, good: bool) {
+    pub fn say(&mut self, text: impl Into<String>, good: bool) {
         self.flash = Some((printable(&text.into()).replace('\n', " "), good, self.now + FLASH));
     }
 
@@ -233,6 +245,7 @@ impl App {
         self.reading = false;
         self.opened = self.now;
         self.project = Some(project.clone());
+        self.starting = false;
         self.select_something();
         (self.picker, self.roles, self.browser) = (None, None, None);
         let mut todo = vec![Do::Open(project)];
@@ -294,7 +307,7 @@ impl App {
                 }
                 if self.project.is_some() && self.state().is_none() {
                     self.project = None; // it was removed
-                    (self.picker, self.roles) = (None, None);
+                    (self.picker, self.roles, self.starting) = (None, None, false);
                 }
                 if self.roles.as_ref().is_some_and(|r| self.card(&r.card).is_none()) {
                     self.roles = None;
@@ -330,6 +343,7 @@ impl App {
             Ok(reply) => reply,
             Err(why) => {
                 self.say(why, false);
+                self.skill_error(&purpose);
                 if let Some(picker) = &mut self.picker {
                     picker.busy = false;
                     if purpose == Purpose::Found {
@@ -347,11 +361,13 @@ impl App {
             }
             Purpose::Show(project) => {
                 let mut todo = self.open(project);
+                self.starting = true;
                 if self.picker.is_none() {
                     todo.extend(self.pick());
                 }
                 return todo;
             }
+            Purpose::SkillOffers(_) | Purpose::Skill => return self.skill_answer(purpose, reply),
             Purpose::Found => {
                 if let (Reply::Found { found }, Some(picker)) = (reply, &mut self.picker) {
                     (picker.found, picker.row) = (Some(found), 0);
@@ -401,6 +417,11 @@ impl App {
         vec![Do::Ask(Request::AddCard { card: Card { name: free, lead: false, kind } }, Purpose::Tell(done))]
     }
 
+    /// Do this once the owner says yes.
+    pub fn ask_to(&mut self, question: String, done: String, yes: Request) {
+        self.confirm = Some(Confirm { question, yes, done });
+    }
+
     fn key(&mut self, key: Key) -> Vec<Do> {
         if key == Key::Ctrl('c') {
             return vec![Do::Quit];
@@ -412,6 +433,9 @@ impl App {
             return self.typing(key);
         }
         self.flash = None;
+        if self.skills.is_some() {
+            return self.skills_key(key);
+        }
         if self.browser.is_some() {
             return self.browsing(key);
         }
@@ -431,7 +455,13 @@ impl App {
         picker.row = picker.row.min(last);
         match key {
             Key::Char('q') => return vec![Do::Quit],
-            Key::Esc | Key::Left => self.picker = None,
+            Key::Esc | Key::Left => {
+                self.picker = None;
+                if std::mem::take(&mut self.starting) && self.overview.skills.iter().any(|s| s.waiting.is_none()) {
+                    self.skills = Some(Skills { starting: true, ..Skills::default() });
+                    return vec![Do::Ask(Request::Skills, Purpose::Tell(String::new()))];
+                }
+            }
             Key::Up | Key::WheelUp | Key::Char('k') => picker.row = picker.row.saturating_sub(1),
             Key::Down | Key::WheelDown | Key::Char('j') => picker.row = (picker.row + 1).min(last),
             Key::Home => picker.row = 0,
@@ -508,6 +538,7 @@ impl App {
                 None if self.row == projects => self.browse(),
                 None => self.type_a(Typing::NewProject),
             },
+            Key::Char('s') => return self.show_skills(),
             Key::Char('n') => self.type_a(Typing::NewProject),
             Key::Char('a') => self.browse(),
             Key::Char('r') => {
@@ -596,7 +627,7 @@ impl App {
         let name = name.trim_start_matches(|c: char| !c.is_ascii_lowercase());
         let name = if name.is_empty() { "project" } else { name };
         let name = free(name, |n| self.overview.projects.iter().any(|p| p.project.name == n));
-        let project = Project { name: name.clone(), folder, off: Vec::new(), seats: BTreeMap::new() };
+        let project = Project { name: name.clone(), folder, off: Vec::new(), seats: BTreeMap::new(), skills_off: Vec::new() };
         vec![Do::Ask(Request::AddProject { project, create }, Purpose::Show(name))]
     }
 
@@ -661,6 +692,7 @@ impl App {
                 self.row = self.overview.projects.iter().position(|p| p.project.name == project).unwrap_or(0);
             }
             Key::Char('a') => return self.pick(),
+            Key::Char('s') => return self.show_skills(),
             Key::Paste(_) => self.say("Press Enter to write a message, then paste.", false),
             Key::Char('p') => self.activity = !self.activity,
             Key::Char('v') => self.reading = !self.reading,
@@ -735,7 +767,7 @@ impl App {
         }
     }
 
-    fn typing(&mut self, key: Key) -> Vec<Do> {
+    pub fn typing(&mut self, key: Key) -> Vec<Do> {
         self.flash = None;
         let Some(p) = &mut self.prompt else { return Vec::new() };
         match key {
@@ -795,13 +827,10 @@ impl App {
                 let (project, card) = (self.project.clone().unwrap_or_default(), self.selected.clone());
                 vec![Do::Ask(Request::Send { project, card, text: text.into(), fresh: false, follow: false }, Purpose::Tell(String::new()))]
             }
-            Typing::NewProject | Typing::ExistingProject => {
-                let folder = match (text.strip_prefix('~'), std::env::home_dir()) {
-                    (Some(rest), Some(home)) => format!("{}{rest}", home.display()),
-                    _ if text.starts_with('/') => text.into(),
-                    _ => std::env::current_dir().unwrap_or_default().join(text).display().to_string(),
-                };
-                self.add_project(folder, what == Typing::NewProject)
+            Typing::NewProject | Typing::ExistingProject => self.add_project(full_path(text), what == Typing::NewProject),
+            Typing::Skills => {
+                let address = text.contains("://") || text.starts_with("git@");
+                self.offer_skills(Some(if address { text.into() } else { full_path(text) }))
             }
             Typing::Card | Typing::Context => {
                 let mut words = text.split_whitespace().map(String::from);
@@ -828,6 +857,14 @@ impl App {
                 }
             }
         }
+    }
+}
+
+fn full_path(text: &str) -> String {
+    match (text.strip_prefix('~'), std::env::home_dir()) {
+        (Some(rest), Some(home)) => format!("{}{rest}", home.display()),
+        _ if text.starts_with('/') => text.into(),
+        _ => std::env::current_dir().unwrap_or_default().join(text).display().to_string(),
     }
 }
 

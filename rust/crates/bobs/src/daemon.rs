@@ -8,13 +8,15 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_REQUEST: usize = 8 << 20;
 const QUIET: Duration = Duration::from_secs(15);
+const LEAVING: Duration = Duration::from_secs(2);
 const CHECK_SERVERS: Duration = Duration::from_secs(30);
 
 /// Tells one build of this program from another.
@@ -28,7 +30,14 @@ pub fn run(paths: &Paths) -> Result<(), String> {
         make_dir(&paths.run)?;
         fs::set_permissions(&paths.run, Permissions::from_mode(0o700))?;
         let lock = File::create(paths.lock())?;
-        lock.try_lock().map_err(|_| io::Error::other("it's already running"))?;
+        // The one before may have said goodbye but not be gone yet.
+        let end = Instant::now() + LEAVING;
+        while lock.try_lock().is_err() {
+            if Instant::now() > end {
+                return Err(io::Error::other("it's already running"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let board = Arc::new(Board::open(paths.clone())?);
         // We hold the lock, so a socket that's still there is left from a crash.
         let _ = fs::remove_file(paths.socket());
@@ -39,6 +48,9 @@ pub fn run(paths: &Paths) -> Result<(), String> {
     thread::spawn(move || {
         loop {
             checking.check_servers();
+            if let Err(e) = checking.check_skills() {
+                eprintln!("couldn't look at the shared skills: {e}");
+            }
             thread::sleep(CHECK_SERVERS);
         }
     });
@@ -76,6 +88,11 @@ fn serve(board: &Board, stream: &UnixStream) -> io::Result<bool> {
         Err(e) => Err(e.to_string()),
     };
     let ok = |done: Result<(), String>| done.map(|()| Reply::Ok);
+    let skills = &board.home.skills;
+    let changed = |reply| {
+        board.signal.raise();
+        reply
+    };
     let reply = match request {
         Err(why) => Err(why),
         Ok(request) => match request {
@@ -98,6 +115,16 @@ fn serve(board: &Board, stream: &UnixStream) -> io::Result<bool> {
             Request::RemoveCard { card } => ok(board.remove_card(&card)),
             Request::SetSeat { project, card, seat } => ok(board.set_seat(&project, &card, seat)),
             Request::SwitchCard { project, card, on } => ok(board.switch_card(&project, &card, on)),
+            Request::Skills => ok(board.check_skills()),
+            Request::Skill { id } => skills.view(&id).map(|(skill, files)| Reply::Skill { skill, files }),
+            Request::OfferSkills { place } => skills.offers(place.as_deref()).map(|offers| Reply::SkillOffers { offers }),
+            Request::AddSkill { path } => changed(skills.propose(Path::new(&path), "you", None).map(|id| Reply::SkillAdded { id })),
+            Request::ApproveSkill { id, version } => changed(skills.approve(&id, version).map(|_| Reply::Ok)),
+            Request::RejectSkill { id } => changed(ok(skills.reject(&id))),
+            Request::RemoveSkill { name } => ok(board.remove_skill(&name)),
+            Request::SwitchSkills { project, names, on } => ok(board.switch_skills(&project, &names, on)),
+            Request::SkillFolder { folder: None } => Ok(Reply::SkillFolder { folder: skills.folder().display().to_string() }),
+            Request::SkillFolder { folder: Some(folder) } => changed(ok(skills.set_folder(Path::new(&folder)))),
             Request::Discover => Ok(Reply::Found { found: bobs_engine::discover(&bobs_engine::PORTS) }),
             Request::Models { url } => Board::models(&url).map(|models| Reply::Models { models }),
             Request::Stop { project, card } => ok(board.stop(&project, card.as_deref())),

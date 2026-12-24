@@ -19,6 +19,7 @@ bobs-proto = { path = "crates/bobs-proto" }
 bobs-store = { path = "crates/bobs-store" }
 bobs-http = { path = "crates/bobs-http" }
 bobs-memory = { path = "crates/bobs-memory" }
+bobs-skills = { path = "crates/bobs-skills" }
 bobs-sandbox = { path = "crates/bobs-sandbox" }
 bobs-models = { path = "crates/bobs-models" }
 bobs-agents = { path = "crates/bobs-agents" }

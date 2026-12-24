@@ -1,7 +1,7 @@
 //! Runs commands inside bubblewrap, so an agent can only touch its own project.
 //!
 //! - **can change** the project's folder, a private `/tmp` and a private home folder
-//! - **can read** installed programs and a few tool folders, such as the Rust toolchain
+//! - **can read** installed programs, a few tool folders, such as the Rust toolchain, and the shared skills
 //! - **can't see** anything else in your home folder: keys, passwords, browser data, other projects, the board
 //! - **git** hooks and settings can't be changed, because they'd run outside the sandbox the next time you use git
 //! - **internet** works, unless [`Rules::network`] is off
@@ -48,6 +48,8 @@ pub struct Sandbox {
     empty: PathBuf,
     rules: Rules,
     gits: Vec<PathBuf>,
+    /// More folders, and whether they can be changed.
+    more: Vec<(PathBuf, bool)>,
 }
 
 impl Sandbox {
@@ -67,7 +69,14 @@ impl Sandbox {
             return Err(io::Error::other("the project and the sandbox's own folder must be apart"));
         }
         let gits = if rules.frozen { Vec::new() } else { files::git_folders(&project)? };
-        Ok(Sandbox { bwrap, user_home, project, empty: private.join("empty"), private, rules, gits })
+        Ok(Sandbox { bwrap, user_home, project, empty: private.join("empty"), private, rules, gits, more: Vec::new() })
+    }
+
+    /// Show one more folder, in the same place. Commands can only change it if you say so.
+    #[must_use]
+    pub fn with(mut self, folder: &Path, change: bool) -> Self {
+        self.more.push((folder.into(), change));
+        self
     }
 
     pub fn project(&self) -> &Path {
@@ -124,6 +133,9 @@ impl Sandbox {
             for p in files::secrets(&self.project)? {
                 a.mount("--ro-bind", Path::new("/dev/null"), &p);
             }
+        }
+        for (folder, change) in &self.more {
+            a.mount(if *change { "--bind-try" } else { "--ro-bind-try" }, folder, folder);
         }
         a.0.push("--chdir".into());
         a.0.push(self.project.clone().into());

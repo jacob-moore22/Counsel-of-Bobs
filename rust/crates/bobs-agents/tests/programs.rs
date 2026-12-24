@@ -57,12 +57,12 @@ impl Fixture {
     }
 
     fn claude(&self, changes: bool, session: Option<&str>) -> End {
-        let turn = Turn { about: "You are claude.".into(), ask: "do it".into(), changes };
+        let turn = Turn { about: "You are claude.".into(), ask: "do it".into(), changes, ..Turn::default() };
         Claude { settings: &self.settings, project: &self.top, time: Duration::from_secs(20) }.run(&turn, session, self, &self.stop)
     }
 
     fn codex(&self, changes: bool, session: Option<&str>) -> End {
-        let turn = Turn { about: "You are codex.".into(), ask: "do it".into(), changes };
+        let turn = Turn { about: "You are codex.".into(), ask: "do it".into(), changes, ..Turn::default() };
         Codex { settings: &self.settings, project: &self.top, time: Duration::from_secs(20) }.run(&turn, session, self, &self.stop)
     }
 
@@ -191,4 +191,18 @@ fn something_left_running_does_not_hold_it_up() {
     let start = Instant::now();
     assert_eq!(f.claude(true, None).state, EndState::Done);
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn shared_skills_cannot_be_edited_and_new_ones_have_a_place() {
+    let folder = |name: &str| Some(PathBuf::from("/data").join(name));
+    for changes in [true, false] {
+        let f = Fixture::new(CLAUDE);
+        let turn = Turn { changes, skills: folder("skills"), new_skills: folder("a \"b\""), ..Turn::default() };
+        Claude { settings: &f.settings, project: &f.top, time: Duration::from_secs(20) }.run(&turn, None, &f, &f.stop);
+        assert!(f.file("args").contains("--disallowedTools\nEdit(//data/skills/**)\n"));
+        Codex { settings: &f.settings, project: &f.top, time: Duration::from_secs(20) }.run(&turn, None, &f, &f.stop);
+        let place = r#"sandbox_workspace_write.writable_roots=["/data/a \"b\""]"#;
+        assert_eq!(f.file("args").contains(place), changes);
+    }
 }

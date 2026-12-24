@@ -16,6 +16,7 @@ pub use program::find;
 
 use bobs_models::Message;
 use bobs_proto::{EndState, What};
+use std::path::PathBuf;
 
 /// What an agent needs from whoever runs it.
 pub trait Host {
@@ -36,6 +37,10 @@ pub struct Turn {
     pub ask: String,
     /// It may change the project. Without this it can only look.
     pub changes: bool,
+    /// The skills that everyone shares. No agent may change them.
+    pub skills: Option<PathBuf>,
+    /// Where it can put a new skill, if it may make one.
+    pub new_skills: Option<PathBuf>,
 }
 
 /// What each agent is told about working for its owner.

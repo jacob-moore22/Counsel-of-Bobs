@@ -12,6 +12,7 @@ A project is a folder that agents work in. `bobs` shows the list; `bobs` inside 
 | Enter | open |
 | a | open an existing folder |
 | n | make a new folder and start a project in it. Type a full path or one from `~`; anything else is made in the folder you started `bobs` in |
+| s | [skills](#skills) |
 | r | take a project off the list. Its folder and history stay |
 | q | quit |
 
@@ -31,12 +32,19 @@ Your whole home folder can't be a project, nor can a folder that overlaps with a
 | c | clear the chat. The agent forgets it; a copy stays in the history file |
 | a | add cards, or switch them on and off for this project |
 | e | roles and priority |
+| s | [skills](#skills), and which are on in this project |
 | l | make this card the lead |
 | o | switch the card on or off in this project |
 | r | remove the card from all projects |
 | v | chat or cards, in a window under 100 columns |
 | Esc | back to the projects |
 | q | close the board. The work goes on |
+
+The **SYSTEM** line at the top shows how busy the computer is:
+
+- **RAM bobs** is what the board, the daemon, the agents and their commands use together. A model server isn't part of it. **all** is what everything on the computer uses, and the total.
+- **GPU** shows the load and the graphics memory (used/total) of each card. With several cards they're numbered: NVIDIA's first in the order of `nvidia-smi`, then AMD's and Intel's. In a narrow window you get the loads and the memory added up. A small graphics chip built into the processor is left out when there are real cards.
+- NVIDIA needs `nvidia-smi`, which comes with its driver. AMD and Intel need nothing extra. For Intel, the load is the time the card wasn't asleep, and its memory isn't shown, because the driver only tells that to programs with special rights. A `?` means the driver doesn't say.
 
 **Paste** with Ctrl+V, Ctrl+Shift+V, a right click (what you copied) or a middle click (what you last selected). Ctrl+V and the mouse need `wl-clipboard` or `xclip`. **To copy** from the board, hold Shift while you select.
 
@@ -94,6 +102,34 @@ Helpers do the work in their own chats, so they remember what you discussed ther
 - **If another agent is working in the project,** the card can only look, and the chat says so.
 - **[NEEDS YOU]** means a card can't go on without an answer. Write it in that chat.
 
+## Skills
+
+A skill is a folder with a `SKILL.md`: instructions for one kind of work, and scripts if it needs them. It's the format that Claude Code and Codex use too. Five come with bobs: `coding`, `code-review`, `research`, `book` and `general`.
+
+**Using them.** Every agent gets the names and short descriptions, and opens the ones that fit. To have one used, name it in your message: `Use /research to compare these two`.
+
+**Per project.** When you start a project, you choose its skills right after its agents. Later, press `s` in the project. Space switches one on or off, `a` all of them. New skills are on. Agents aren't told about one that's off, but you can still name it.
+
+**New ones from agents.** Say "make a skill out of this". Agents may also make one by themselves if they worked out something that will help again. It works at once in the project where it was made. Under NEEDS YOU you see that it waits: press `s`, Enter to read all of it, then `y` to share it with all projects or `n` to throw it away. If it changes a skill you have, you see what's different.
+
+**Adding them yourself.** At the end of the list: from what's installed for Claude Code or Codex, or from a folder or a git address, such as `https://github.com/WHO/REPO/tree/main/skills/NAME`. The originals stay as they are, and you read each one before it's shared. Some have a licence that doesn't let you pass on copies; bobs says so if it can tell. No licence at all doesn't mean you may.
+
+**What bobs checks.** Skills with something that looks like a key are refused. You get a warning for scripts, email and IP addresses, paths in your home folder, and invisible characters. It can't find everything, so do read them.
+
+**Where they are.** In `skills/` at the top of this repo, as plain files. Commit them like anything else, and remember that pushing publishes them. `bobs skill folder ~/my-skills` moves to another folder, such as a repo of its own, and copies them there.
+
+Agents don't work from that folder but from approved copies. So a change there, from your editor or a `git pull`, also waits for you. Removed and replaced versions are kept in `~/.local/share/bobs/skills/old`. Claude Code runs with your permissions, so it could get around all this if it tried; bobs puts back approved copies that were changed.
+
+```sh
+bobs skills                                # all of them
+bobs skill show research
+bobs skill add installed                   # list what could be added
+bobs skill add ~/some/folder NAME
+bobs skill approve NAME                    # shows it, then asks
+bobs skill off book --project shop
+bobs project add ~/code/shop --skills coding,code-review
+```
+
 ## Commands
 
 `bobs help` lists them. Without `--project`, they use the project whose folder you're in.
@@ -121,9 +157,11 @@ A run of one agent ends after 2 hours. For your own models, one command can take
 |---|---|
 | `~/.config/bobs/` | cards and projects |
 | `~/.local/share/bobs/projects/NAME/events.jsonl` | everything that happened in a project |
+| `skills/` in this repo | the shared skills, unless you moved them |
+| `~/.local/share/bobs/skills/` | approved copies, what waits for you, and old versions |
 | `~/.local/share/bobs/daemon.log` | what the background program had to say |
 
-Nothing is stored in your projects or in this repo. `BOBS_HOME=/some/folder` puts settings and data in one folder, for trying things out apart from your real setup.
+Nothing is stored in your projects, and in this repo only the shared skills. `BOBS_HOME=/some/folder` puts settings and data in one folder, for trying things out apart from your real setup.
 
 ## If something's wrong
 

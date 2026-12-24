@@ -104,7 +104,7 @@ mod tests {
     fn there_is_never_more_than_one_lead() {
         let card = |name: &str, lead| Card { name: name.into(), lead, kind: CardKind::Codex(Subscription::default()) };
         let mut cards = vec![card("a", true), card("b", false), card("c", false)];
-        let mut p = Project { name: "p".into(), folder: "/p".into(), off: Vec::new(), seats: BTreeMap::new() };
+        let mut p = Project { name: "p".into(), folder: "/p".into(), off: Vec::new(), seats: BTreeMap::new(), skills_off: Vec::new() };
         let leads = |p: &Project, cards: &[Card]| -> Vec<String> {
             cards.iter().filter(|c| p.seat(c).has(Role::Lead)).map(|c| c.name.clone()).collect()
         };

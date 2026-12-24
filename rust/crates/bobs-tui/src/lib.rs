@@ -9,6 +9,7 @@ mod clipboard;
 mod keys;
 mod model;
 mod screen;
+mod skills;
 mod system;
 mod term;
 mod text;
@@ -17,7 +18,7 @@ mod view;
 use app::{App, Do, Msg};
 use bobs_proto::{Reply, Request};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ pub fn run(daemon: Arc<dyn Daemon>, project: Option<String>) -> Result<(), Strin
     let mut app = App::new(width, height, project);
     // Which project's events are wanted now. Threads for an earlier one see that it moved on, and end.
     let current = Arc::new(AtomicU64::new(0));
+    let process = Arc::new(AtomicU32::new(0));
     let (work, asks) = channel::<(Request, app::Purpose)>();
     {
         let (daemon, tell) = (daemon.clone(), tell.clone());
@@ -55,10 +57,11 @@ pub fn run(daemon: Arc<dyn Daemon>, project: Option<String>) -> Result<(), Strin
     }
     {
         let (daemon, tell) = (daemon.clone(), tell.clone());
-        thread::spawn(move || overviews(&*daemon, &tell));
+        let process = process.clone();
+        thread::spawn(move || overviews(&*daemon, &tell, &process));
     }
     terminal.listen(tell.clone()).map_err(|e| e.to_string())?;
-    system::watch(tell.clone());
+    system::watch(tell.clone(), process);
 
     let mut screen = screen::Screen::new(width, height);
     let mut todo = app.start();
@@ -71,7 +74,7 @@ pub fn run(daemon: Arc<dyn Daemon>, project: Option<String>) -> Result<(), Strin
                     thread::spawn(move || drop(tell.send(Msg::Pasted(clipboard::read(selected)))));
                 }
                 // This one can take a moment, and nothing else should wait for it.
-                Do::Ask(request @ Request::Discover, purpose) => {
+                Do::Ask(request @ (Request::Discover | Request::OfferSkills { .. }), purpose) => {
                     let (daemon, tell) = (daemon.clone(), tell.clone());
                     thread::spawn(move || drop(tell.send(Msg::Answer(purpose, daemon.ask(&request)))));
                 }
@@ -105,17 +108,19 @@ pub fn run(daemon: Arc<dyn Daemon>, project: Option<String>) -> Result<(), Strin
     }
 }
 
-fn overviews(daemon: &dyn Daemon, tell: &Sender<Msg>) {
+fn overviews(daemon: &dyn Daemon, tell: &Sender<Msg>, process: &AtomicU32) {
     loop {
         if let Ok(replies) = daemon.stream(&Request::Overview { follow: true }) {
             for reply in replies.map_while(Result::ok) {
-                if let Reply::Overview(overview) = reply
-                    && tell.send(Msg::Overview(overview)).is_err()
-                {
-                    return;
+                if let Reply::Overview(overview) = reply {
+                    process.store(overview.daemon, Ordering::Relaxed);
+                    if tell.send(Msg::Overview(overview)).is_err() {
+                        return;
+                    }
                 }
             }
         }
+        process.store(0, Ordering::Relaxed);
         if tell.send(Msg::DaemonGone).is_err() {
             return;
         }

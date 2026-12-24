@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Goes up when a client and a daemon can no longer understand each other. `Status` with its `protocol`, `build` and
 /// `running`, and `Shutdown`, have to stay as they are, because that's how a new version replaces an old one.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 
 /// The chat with all cards of a project at once. No card can have this name.
 pub const EVERYONE: &str = "everyone";
@@ -127,6 +127,9 @@ pub struct Project {
     /// What each card does here. [`Project::seat`] knows what holds for a card that isn't listed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seats: BTreeMap<String, Seat>,
+    /// Skills that agents aren't told about here. New ones are on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_off: Vec<String>,
 }
 
 /// One agent on the board.
@@ -259,6 +262,43 @@ pub enum Request {
     },
     /// Which agents and models this computer has that a card could run on.
     Discover,
+    /// Look at the shared skills folder again. The overview has what's there.
+    Skills,
+    /// All of a skill: a waiting one by its id, an approved one by its name.
+    Skill {
+        id: String,
+    },
+    /// Skills that could be added: the installed ones, or those in a folder or at a git address.
+    OfferSkills {
+        #[serde(default)]
+        place: Option<String>,
+    },
+    /// Have the skill in a folder wait for approval.
+    AddSkill {
+        path: String,
+    },
+    /// Share a waiting skill with all agents. Only the owner can.
+    ApproveSkill {
+        id: String,
+        version: u64,
+    },
+    RejectSkill {
+        id: String,
+    },
+    RemoveSkill {
+        name: String,
+    },
+    /// Whether agents hear about these skills in this project.
+    SwitchSkills {
+        project: String,
+        names: Vec<String>,
+        on: bool,
+    },
+    /// Where the shared skills folder is, or put it somewhere else.
+    SkillFolder {
+        #[serde(default)]
+        folder: Option<String>,
+    },
     /// Send a message to a card, or to all of them with [`EVERYONE`]. Answers `Started`, then the runs' events if `follow`.
     Send {
         project: String,
@@ -315,6 +355,20 @@ pub enum Reply {
     Found {
         found: Vec<Found>,
     },
+    Skill {
+        skill: SkillInfo,
+        files: Vec<SkillFile>,
+    },
+    SkillOffers {
+        offers: Vec<SkillOffer>,
+    },
+    /// It waits under this id, or None if the same one is shared already.
+    SkillAdded {
+        id: Option<String>,
+    },
+    SkillFolder {
+        folder: String,
+    },
     Started {
         runs: Vec<Started>,
     },
@@ -338,11 +392,61 @@ pub enum Found {
     },
 }
 
+/// A skill that agents can use, or that waits for the owner's approval.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub licence: Option<String>,
+    /// Its id while it waits. None once it's approved.
+    pub waiting: Option<String>,
+    /// Who made it or where it came from, while it waits.
+    pub from: String,
+    /// Where it was made. It works there already.
+    pub project: Option<String>,
+    /// There's an approved one with this name, which this would replace.
+    pub changes: bool,
+    pub files: usize,
+    pub scripts: usize,
+    pub warnings: Vec<String>,
+    /// Tells one content from another.
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkillFile {
+    pub path: String,
+    pub script: bool,
+    /// Each with `+` if it's new, `-` if it goes, or a space.
+    pub lines: Vec<(char, String)>,
+}
+
+/// A skill that could be added.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SkillOffer {
+    pub path: String,
+    pub name: String,
+    pub description: String,
+    pub licence: Option<String>,
+    pub scripts: usize,
+    /// Its licence seems to forbid passing on copies.
+    pub limited: bool,
+    /// The very same one is shared already.
+    pub have: bool,
+    /// Why it can't be added.
+    pub problem: Option<String>,
+}
+
 /// Everything there is, and what it's doing.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Overview {
     pub projects: Vec<ProjectState>,
     pub cards: Vec<CardState>,
+    #[serde(default)]
+    pub skills: Vec<SkillInfo>,
+    /// The daemon's process. The agents run under it.
+    #[serde(default)]
+    pub daemon: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

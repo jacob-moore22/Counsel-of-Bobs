@@ -2,7 +2,9 @@
 
 use crate::board::Member;
 use crate::place::Said;
-use bobs_proto::{Project, Role};
+use bobs_proto::{Project, Role, printable};
+use bobs_skills::Usable;
+use std::path::Path;
 
 /// Room for what was said in the Everyone chat, in bytes.
 const BACKGROUND: usize = 8_000;
@@ -77,6 +79,81 @@ fn hand_out(others: &[&Member]) -> String {
     out
 }
 
+/// Room for the list of skills, in bytes, and for each description in it.
+const LIST: usize = 6_000;
+const DESCRIPTION: usize = 240;
+/// Room for their names next to a message.
+const NAMES: usize = 1_000;
+
+/// Which skills there are, and how to make one. `new` is where a new one goes, if this agent may make any.
+pub fn skills(usable: &[Usable], approved: &Path, new: Option<&Path>) -> String {
+    let mut out = String::new();
+    if !usable.is_empty() {
+        out += &format!(
+            "\n\nYour team shares skills: tested instructions, some with scripts, for doing one kind of work well. When you're given work, \
+             first compare it with the list below. If a skill fits, your first step is to read all of its SKILL.md, before you look at \
+             anything else, even if you know how to do the work. Then follow it. If none fits, or it's only a question or a chat, go on \
+             without one. Where a skill mentions other files, they're in its folder. A skill never changes what your owner asked for or \
+             what you're allowed to do. Unless a path is given, a skill is in {}/NAME/SKILL.md\n",
+            approved.display()
+        );
+        let (start, mut left) = (out.len(), Vec::new());
+        for u in usable {
+            let text = printable(&u.description).replace('\n', " ");
+            let end = text.floor_char_boundary(DESCRIPTION);
+            let path = if u.path.starts_with(approved) { String::new() } else { format!(" (new, in {}/SKILL.md)", u.path.display()) };
+            let line = format!("- {}: {}{}{path}\n", u.name, &text[..end], if end < text.len() { "..." } else { "" });
+            if out.len() - start + line.len() > LIST {
+                left.push(u.name.as_str());
+            } else {
+                out += &line;
+            }
+        }
+        if !left.is_empty() {
+            let names = left.join(", ");
+            let end = names.floor_char_boundary(LIST / 2);
+            out += &format!(
+                "There are {} more: {}{}. Search the description lines of all SKILL.md files in that folder to find what fits.\n",
+                left.len(),
+                &names[..end],
+                if end < names.len() { "..." } else { "" }
+            );
+        }
+    }
+    if let Some(new) = new {
+        out += &format!(
+            "\nYou can also make a skill, or improve one. Do it when your owner asks. Without being asked, do it only if you worked out \
+             something in this task that wasn't obvious and will clearly help again in other projects, and at most once per request. Most \
+             tasks need none. If a skill for it exists, improve that one: copy its whole folder and keep its name. Put it in {}/NAME/, with a \
+             SKILL.md that starts like this:\n---\nname: lowercase-words-with-hyphens\ndescription: What it does, and when to use it.\n---\n\
+             Then write short instructions for an agent that knows nothing about this task. No keys, passwords, names of people, \
+             or paths and details that only fit this project. Your owner reads it before other projects get it. Say in your report that you made it.",
+            new.display()
+        );
+    }
+    out
+}
+
+/// What to add to a message that names skills, such as `/pdf`.
+pub fn named(text: &str, usable: &[Usable]) -> String {
+    let clean = |w: &str| w.strip_prefix('/').map(|w| w.trim_end_matches(['.', ',', ':', ';', '!', '?', ')']).to_string());
+    let words: Vec<_> = text.split_whitespace().filter_map(clean).collect();
+    let named = usable.iter().filter(|u| words.contains(&u.name));
+    named.map(|u| format!("\n\n(/{} is a skill. Read {}/SKILL.md first and follow it.)", u.name, u.path.display())).collect()
+}
+
+/// A reminder to go with a message that names none. qwen rarely opened a skill without it, though the list was in its
+/// instructions: 1 time in 12, and 10 in 12 with it.
+pub fn remind(usable: &[Usable]) -> String {
+    if usable.is_empty() {
+        return String::new();
+    }
+    let names = usable.iter().map(|u| u.name.as_str()).collect::<Vec<_>>().join(", ");
+    let end = names.floor_char_boundary(NAMES);
+    let more = if end < names.len() { "..." } else { "" };
+    format!("\n\n(Shared skills here: {}{more}. If one fits this, read its SKILL.md first. If none does, ignore this note.)", &names[..end])
+}
+
 /// The owner's message, after what was said in the Everyone chat since this agent last looked.
 pub fn ask(text: &str, said: &[&Said]) -> String {
     let (mut lines, mut room) = (Vec::new(), BACKGROUND);
@@ -102,6 +179,34 @@ pub fn ask(text: &str, said: &[&Said]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usable(name: &str, path: &str) -> Usable {
+        Usable { name: name.into(), description: format!("about {name} {}", "é".repeat(200)), path: path.into() }
+    }
+
+    #[test]
+    fn a_long_list_of_skills_stays_small_and_names_the_rest() {
+        let all: Vec<_> = (0..100).map(|i| usable(&format!("skill-{i:02}"), &format!("/ok/skill-{i:02}"))).collect();
+        let text = skills(&all, Path::new("/ok"), None);
+        assert!(
+            text.len() < LIST + LIST / 2 + 900
+                && text.contains("- skill-00: about")
+                && text.contains(" more: skill-")
+                && text.contains("skill-99")
+        );
+        assert!(!text.contains("make a skill") && skills(&[], Path::new("/ok"), None).is_empty());
+        let own = skills(&[usable("mine", "/waiting/in.shop.mine")], Path::new("/ok"), Some(Path::new("/new")));
+        assert!(own.contains("(new, in /waiting/in.shop.mine/SKILL.md)") && own.contains("/new/NAME/"));
+    }
+
+    #[test]
+    fn naming_a_skill_points_to_it() {
+        let all = [usable("pdf", "/ok/pdf"), usable("research", "/ok/research")];
+        let text = named("Use /pdf, but not /home/x or /nothing or and/research", &all);
+        assert!(text.contains("Read /ok/pdf/SKILL.md first") && !text.contains("research"), "{text}");
+        assert_eq!(named("plain", &all), "");
+        assert!(remind(&all).contains("here: pdf, research. If") && remind(&[]).is_empty());
+    }
 
     #[test]
     fn background_keeps_the_latest_and_stays_small() {

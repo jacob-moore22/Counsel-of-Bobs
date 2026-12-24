@@ -13,6 +13,7 @@ workspace = true
 bobs-proto.workspace = true
 bobs-store.workspace = true
 bobs-memory.workspace = true
+bobs-skills.workspace = true
 bobs-models.workspace = true
 bobs-sandbox.workspace = true
 bobs-agents.workspace = true

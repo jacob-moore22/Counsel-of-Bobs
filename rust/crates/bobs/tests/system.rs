@@ -3,7 +3,8 @@
 use bobs_http::{Limits, Request, Responder, Server};
 use bobs_proto::json::{self, Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -77,6 +78,8 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = self.run(&["shutdown"]);
+        // Approved skills are locked.
+        let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&self.top).output();
         let _ = fs::remove_dir_all(&self.top);
     }
 }
@@ -358,7 +361,15 @@ fn an_idle_daemon_of_another_build_is_replaced() {
     let copy = f.top.join("bobs-new");
     fs::copy(env!("CARGO_BIN_EXE_bobs"), &copy).unwrap();
     let mut c = Command::new(&copy);
-    let done = c.arg("projects").env("BOBS_HOME", f.top.join("home")).current_dir(f.top.join("shop")).output().unwrap();
+    c.arg("projects").env("BOBS_HOME", f.top.join("home")).current_dir(f.top.join("shop"));
+    // A process that another test starts just now can still have the copy open for writing.
+    let end = Instant::now() + Duration::from_secs(5);
+    let done = loop {
+        match c.output() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            done => break done.unwrap(),
+        }
+    };
     assert!(done.status.success() && String::from_utf8_lossy(&done.stdout).contains("shop"), "{done:?}");
     assert_ne!(daemon_of(&f), old);
 }
@@ -423,4 +434,82 @@ fn folders_that_would_be_unsafe_are_refused() {
     assert!(f.fails(&["send", "nobody", "hi"]).contains("no card called nobody"));
     assert!(f.fails(&["send", "qwen", ""]).contains("empty"));
     assert_eq!(f.ok(&["projects"]).lines().count(), 1);
+}
+
+/// Ask the daemon, as the board does.
+fn ask(f: &Fixture, request: &Value) -> Value {
+    let mut socket = UnixStream::connect(f.top.join("home/run/daemon.sock")).unwrap();
+    socket.write_all(format!("{request}\n").as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    json::from_str(&line).unwrap()
+}
+
+#[test]
+fn a_skill_made_in_one_project_reaches_the_others_once_approved() {
+    let f = Fixture::with(|about, last, to| {
+        let folder = |after: &str| about.split_once(after).unwrap().1.split_once("/NAME/").unwrap().0.to_string();
+        let make = |body: &str| {
+            let head = "---\\nname: tables\\ndescription: How to make tables\\n---\\n";
+            format!("mkdir -p {0}/tables && printf -- '{head}{body}\\n' > {0}/tables/SKILL.md", folder("Put it in "))
+        };
+        match last {
+            "make one" => shell(to, &make("Use pipes.")),
+            // The first try has a key in it, the second hasn't.
+            last if last.starts_with("make a bad one") => shell(to, &(make(&format!("ghp_{}", "a1b2c3d4".repeat(5))) + "; echo first try")),
+            last if last.contains("first try") => say(to, "What I did."),
+            last if last.contains("can't be used: SKILL.md seems to have a key") => shell(to, &make("Use dots.")),
+            last if last.starts_with("list") => {
+                say(to, if about.contains("- tables: How to make tables") { "tables is there" } else { "no tables" })
+            }
+            // The pointer that `/tables` gives must work inside the sandbox, and not allow changes.
+            last if last.starts_with("use /tables") => {
+                let path = last.split_once("Read ").unwrap().1.split_once(" first").unwrap().0;
+                shell(to, &format!("cat {path}; echo bad >> {path} || echo locked"));
+            }
+            last if last.contains("Use ") => say(to, last),
+            _ => say(to, "My report."),
+        }
+    });
+    fs::create_dir(f.top.join("blog")).unwrap();
+    f.ok(&["project", "add", "../blog"]);
+    let shown = f.ok(&["send", "qwen", "make one"]);
+    assert!(shown.contains("qwen made the skill tables") && shown.contains("My report."), "{shown}");
+    assert!(f.ok(&["send", "qwen", "list"]).contains("tables is there"), "it works at once where it was made");
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
+    let shown = f.ok(&["send", "qwen", "use /tables"]);
+    assert!(shown.contains("Use pipes.") && shown.contains("locked"), "{shown}");
+
+    assert!(f.ok(&["skills"]).contains("tables  (waits for you, from qwen)"));
+    assert!(f.fails(&["skill", "approve", "tables"]).contains("only you can approve"), "an agent could run that");
+    let seen = ask(&f, &json!({"do": "skill", "id": "in.shop.tables"}));
+    let version = seen["skill"]["version"].as_u64().unwrap_or_else(|| panic!("{seen}"));
+    let approve = |version: u64| ask(&f, &json!({"do": "approve_skill", "id": "in.shop.tables", "version": version}));
+    assert!(approve(version ^ 1)["message"].as_str().unwrap().contains("changed since"));
+    assert_eq!(approve(version)["message"], Value::Null);
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("tables is there"));
+    assert!(f.ok(&["send", "--project", "blog", "qwen", "use /tables"]).contains("locked"));
+    assert!(f.top.join("home/skills/tables/SKILL.md").exists());
+
+    // Switched off, agents don't hear of it, but the owner can still name it.
+    f.ok(&["skill", "off", "tables", "--project", "blog"]);
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "use /tables"]).contains("locked"));
+    f.ok(&["skill", "on", "tables", "--project", "blog"]);
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("tables is there"));
+    fs::create_dir(f.top.join("wiki")).unwrap();
+    assert!(f.fails(&["project", "add", "../wiki", "--skills", "nothing"]).contains("no shared skill nothing"));
+    f.ok(&["project", "add", "../wiki", "--skills", "none"]);
+    assert!(f.ok(&["send", "--project", "wiki", "qwen", "list"]).contains("no tables"));
+
+    let shown = f.ok(&["send", "qwen", "make a bad one"]);
+    assert!(shown.contains("qwen made the skill tables"), "{shown}");
+    // What counts as its answer is the report, and not what it said about correcting the skill.
+    let events = fs::read_to_string(f.top.join("home/data/projects/shop/events.jsonl")).unwrap();
+    assert!(events.lines().last().unwrap().contains("What I did."), "{events}");
+    let shown = f.ok(&["skill", "show", "tables"]);
+    assert!(shown.contains("- Use pipes.") && shown.contains("+ Use dots.") && !shown.contains("ghp_"), "{shown}");
+    f.ok(&["skill", "reject", "tables"]);
+    f.ok(&["skill", "remove", "tables"]);
+    assert!(!f.ok(&["skills"]).contains("tables") && !f.top.join("home/skills/tables").exists());
 }

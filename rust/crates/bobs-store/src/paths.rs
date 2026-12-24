@@ -7,6 +7,8 @@ pub struct Paths {
     pub config: PathBuf,
     pub data: PathBuf,
     pub run: PathBuf,
+    /// The shared skills, unless the owner put them elsewhere.
+    pub skills: PathBuf,
 }
 
 impl Paths {
@@ -18,11 +20,19 @@ impl Paths {
         }
         let home = var("HOME").ok_or("HOME isn't set")?;
         let data = var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share")).join("bobs");
-        Ok(Paths { config: var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("bobs"), run: data.join("run"), data })
+        // In the repo this was built from, or if that's gone, with the rest.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).filter(|p| p.join("rust").is_dir());
+        let skills = repo.map_or(data.join("shared-skills"), |p| p.join("skills"));
+        Ok(Paths {
+            skills,
+            config: var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("bobs"),
+            run: data.join("run"),
+            data,
+        })
     }
 
     pub fn under(home: &Path) -> Self {
-        Paths { config: home.join("config"), data: home.join("data"), run: home.join("run") }
+        Paths { config: home.join("config"), data: home.join("data"), run: home.join("run"), skills: home.join("skills") }
     }
 
     pub fn cards(&self) -> PathBuf {
@@ -57,6 +67,11 @@ impl Paths {
     /// What a card remembers of a chat: its own one, or the one with everyone.
     pub fn conversation(&self, project: &str, card: &str, everyone: bool) -> PathBuf {
         self.project(project).join(if everyone { "conversations/everyone" } else { "conversations" }).join(format!("{card}.json"))
+    }
+
+    /// Where agents put skills they make in a project, until we take them.
+    pub fn new_skills(&self, project: &str) -> PathBuf {
+        self.project(project).join("new-skills")
     }
 
     /// A card's private home folder inside the sandbox.

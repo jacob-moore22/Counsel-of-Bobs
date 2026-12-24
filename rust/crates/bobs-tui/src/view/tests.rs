@@ -2,7 +2,11 @@ use super::*;
 use crate::app::{Do, Msg, Purpose};
 use crate::keys::Key;
 use crate::model::tests::{asked, ended, event, text, tool};
-use bobs_proto::{Card, CardState, ModelServer, Offered, Overview, Project, Reply, Request, Running, Seat, Subscription, What};
+use crate::system::Gpu;
+use bobs_proto::{
+    Card, CardState, ModelServer, Offered, Overview, Project, Reply, Request, Running, Seat, SkillFile, SkillInfo, SkillOffer,
+    Subscription, What,
+};
 
 const NOW: u64 = 1_798_130_030_000;
 
@@ -11,12 +15,20 @@ fn overview() -> Overview {
         ModelServer { url: "http://127.0.0.1:1/v1".into(), model: "qwen3.5-122b".into(), context: 9000, vision: false, max_tokens: 100 };
     let card = |name: &str, lead, kind, up| CardState { card: Card { name: name.into(), lead, kind }, up };
     let project = |name: &str, blocked: &[&str]| ProjectState {
-        project: Project { name: name.into(), folder: format!("/code/{name}"), off: vec!["codex".into()], seats: Default::default() },
+        project: Project {
+            name: name.into(),
+            folder: format!("/code/{name}"),
+            off: vec!["codex".into()],
+            seats: Default::default(),
+            skills_off: Vec::new(),
+        },
         running: Vec::new(),
         blocked: blocked.iter().map(ToString::to_string).collect(),
         last: NOW - 90_000,
     };
     Overview {
+        daemon: 0,
+        skills: Vec::new(),
         projects: vec![project("shop", &[]), project("blog", &["claude"])],
         cards: vec![
             card("claude", true, CardKind::ClaudeCode(Subscription::default()), None),
@@ -224,6 +236,22 @@ fn a_server_is_added_by_pasting_its_address() {
 }
 
 #[test]
+fn the_system_line_says_as_much_as_fits() {
+    let gb = 1u64 << 30;
+    let gpu = |busy, used| Gpu { busy: Some(busy), memory: Some((used * gb, 95 * gb)), ..Gpu::default() };
+    let mut stats = Stats { cpu: Some(5), memory: Some((25 * gb, 123 * gb)), ours: Some(412 << 20), gpus: vec![gpu(97, 88), gpu(0, 85)] };
+    let line = |stats: &Stats, room| system(stats, room).join("  ·  ");
+    let ram = "CPU 5%  ·  RAM bobs 412M, all 25.0/123G  ·  ";
+    assert_eq!(line(&stats, 120), format!("{ram}GPU0 97% 88.0/95G  ·  GPU1 0% 85.0/95G"));
+    assert_eq!(line(&stats, 78), format!("{ram}GPUs 97% 0%  ·  VRAM 173.0/190G"));
+    assert_eq!(line(&stats, 60), format!("{ram}GPUs 97% 0%"));
+    stats.gpus = vec![Gpu { busy: None, ..Gpu::default() }];
+    assert_eq!(line(&stats, 120), format!("{ram}GPU ?"));
+    (stats.gpus, stats.ours) = (Vec::new(), Some(3 * gb));
+    assert_eq!(line(&stats, 120), "CPU 5%  ·  RAM bobs 3.0G, all 25.0/123G");
+}
+
+#[test]
 fn roles_are_ticked_in_a_box() {
     let mut app = open(120, 34, &[]);
     assert!(shown(&mut app).contains("ROLE  lead  ·  priority 50"));
@@ -370,4 +398,121 @@ fn every_size_works() {
     }
     let mut app = App::new(100, 30, None);
     assert!(shown(&mut app).contains("No projects yet"));
+}
+
+fn skill(name: &str, waiting: Option<&str>) -> SkillInfo {
+    SkillInfo {
+        name: name.into(),
+        description: format!("about {name}"),
+        waiting: waiting.map(Into::into),
+        from: "qwen".into(),
+        project: waiting.map(|_| "shop".into()),
+        scripts: 1,
+        version: 7,
+        ..SkillInfo::default()
+    }
+}
+
+#[test]
+fn a_waiting_skill_is_read_before_it_is_shared() {
+    let mut app = open(110, 24, &[]);
+    let skills = vec![skill("tables", Some("in.shop.tables")), skill("coding", None)];
+    app.on(Msg::Overview(Overview { skills, ..overview() }));
+    assert!(shown(&mut app).contains("the skill tables waits for your approval (s)"));
+    assert!(matches!(&keys(&mut app, "s")[..], [Do::Ask(Request::Skills, _)]));
+    let text = shown(&mut app);
+    for want in
+        ["▶ [✓] tables  [WAITS FOR YOU: from qwen in shop]  1 script", "about tables", "coding", "+ Add from a folder or a git address"]
+    {
+        assert!(text.contains(want), "{want}:\n{text}");
+    }
+    assert_eq!(keys(&mut app, "\n"), [Do::Ask(Request::Skill { id: "in.shop.tables".into() }, Purpose::Skill)]);
+    let mut lines: Vec<_> = (0..60).map(|i| (' ', format!("line {i}"))).collect();
+    lines.push(('+', "the \u{1b}[2Jend".into()));
+    let files = vec![SkillFile { path: "scripts/run.sh".into(), script: true, lines }];
+    let mut skill = skill("tables", Some("in.shop.tables"));
+    skill.warnings = vec!["SKILL.md has an email address".into()];
+    app.on(Msg::Answer(Purpose::Skill, Ok(Reply::Skill { skill, files })));
+    let text = shown(&mut app);
+    for want in [
+        "press y to share it",
+        "! It has scripts: scripts/run.sh",
+        "! SKILL.md has an email address",
+        "── scripts/run.sh  (script)",
+        "line 0",
+    ] {
+        assert!(text.contains(want), "{want}:\n{text}");
+    }
+    app.on(Msg::Key(Key::End));
+    let text = shown(&mut app);
+    assert!(text.contains("+ the [2Jend") && text.contains("100%") && !text.contains("line 0"), "{text}");
+    let done = keys(&mut app, "y");
+    assert!(matches!(&done[..], [Do::Ask(Request::ApproveSkill { id, version: 7 }, _)] if id == "in.shop.tables"), "{done:?}");
+    // Back on the list, where only an approved one can be removed.
+    assert!(shown(&mut app).contains("Skills that your agents share, and which are on in shop"));
+    keys(&mut app, "r");
+    assert!(app.confirm.is_none());
+    keys(&mut app, "jr");
+    assert_eq!(keys(&mut app, "y").len(), 1);
+}
+
+#[test]
+fn a_new_project_asks_for_agents_and_then_for_skills() {
+    let mut app = app(120, 24);
+    let mut all = Overview { skills: vec![skill("coding", None), skill("research", None)], ..overview() };
+    app.on(Msg::Overview(all.clone()));
+    app.on(Msg::Answer(Purpose::Show("shop".into()), Ok(Reply::Ok)));
+    assert!(shown(&mut app).contains("Who works in this project?"));
+    app.on(Msg::Key(Key::Esc));
+    let text = shown(&mut app);
+    assert!(text.contains("Which skills should agents use in shop?") && text.contains("▶ [✓] coding"), "{text}");
+    let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let is = |done: Vec<Do>, want: &[&str], turn: bool| matches!(&done[..], [Do::Ask(Request::SwitchSkills { project, names: n, on }, _)] if project == "shop" && *n == names(want) && *on == turn);
+    assert!(is(keys(&mut app, " "), &["coding"], false));
+    all.projects[0].project.skills_off = names(&["coding"]);
+    app.on(Msg::Overview(all));
+    assert!(shown(&mut app).contains("[ ] coding"));
+    assert!(is(keys(&mut app, " "), &["coding"], true) && is(keys(&mut app, "a"), &["coding", "research"], true));
+    // It asks only once.
+    app.on(Msg::Key(Key::Esc));
+    keys(&mut app, "a");
+    app.on(Msg::Key(Key::Esc));
+    assert!(app.skills.is_none());
+}
+
+#[test]
+fn skills_can_be_added_from_what_is_installed_or_an_address() {
+    let mut app = app(110, 24);
+    keys(&mut app, "s");
+    let here = Purpose::SkillOffers(None);
+    assert_eq!(keys(&mut app, "\n"), [Do::Ask(Request::OfferSkills { place: None }, here.clone())]);
+    assert!(shown(&mut app).contains("Looking..."));
+    let offer = |name: &str, limited, problem: Option<&str>| SkillOffer {
+        path: format!("/x/{name}"),
+        name: name.into(),
+        limited,
+        problem: problem.map(Into::into),
+        ..SkillOffer::default()
+    };
+    let offers = vec![offer("broken", false, Some("it has no description")), offer("pdf", true, None)];
+    app.on(Msg::Answer(here, Ok(Reply::SkillOffers { offers })));
+    let text = shown(&mut app);
+    assert!(text.contains("pdf  licence limits copying") && text.contains("broken  can't be added"), "{text}");
+    assert_eq!(keys(&mut app, "\n"), []);
+    assert!(shown(&mut app).contains("it has no description."));
+    let pdf = [Do::Ask(Request::AddSkill { path: "/x/pdf".into() }, Purpose::Skill)];
+    assert_eq!(app.on(Msg::Key(Key::Click(5, PICK_TOP + 2))), pdf);
+    let id = Some("added.pdf".to_string());
+    let read = [Do::Ask(Request::Skill { id: "added.pdf".into() }, Purpose::Skill)];
+    assert_eq!(app.on(Msg::Answer(Purpose::Skill, Ok(Reply::SkillAdded { id }))), read);
+
+    app.on(Msg::Key(Key::Esc));
+    let place = "https://github.com/a/b";
+    assert!(keys(&mut app, "j").is_empty() && app.on(Msg::Key(Key::Paste(place.into()))).is_empty());
+    let asked = keys(&mut app, "\n");
+    let there = Purpose::SkillOffers(Some(place.into()));
+    assert_eq!(asked, [Do::Ask(Request::OfferSkills { place: Some(place.into()) }, there.clone())]);
+    app.on(Msg::Answer(there, Err("no such place".into())));
+    let text = shown(&mut app);
+    assert!(text.contains("no such place") && text.contains("+ Add from what's installed"), "{text}");
 }

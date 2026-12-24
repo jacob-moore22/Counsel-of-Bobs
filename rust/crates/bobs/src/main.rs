@@ -5,6 +5,7 @@ mod commands;
 mod daemon;
 mod doctor;
 mod show;
+mod skills;
 
 use std::process::ExitCode;
 

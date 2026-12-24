@@ -4,9 +4,14 @@ use crate::app::{App, Choice, Typing};
 use crate::browse::Row;
 use crate::model::{Action, From, Kind, Live};
 use crate::screen::{Screen, Style, clip, text_width};
+use crate::system::Stats;
 use crate::term::Local;
 use crate::text::{Line, layout};
 use bobs_proto::{CardKind, EVERYONE, EndState, Found, ProjectState, Role, printable};
+
+mod skills;
+
+pub use skills::skill_at;
 
 const HEADER: usize = 5;
 /// Where the list of projects starts, and how many rows each takes.
@@ -37,7 +42,9 @@ pub fn draw(app: &mut App, s: &mut Screen) {
     }
     header(app, s);
     let body = Area { x: 0, y: HEADER, w: s.width, h: s.height - HEADER - 1 };
-    if app.browser.is_some() {
+    if app.skills.is_some() {
+        skills::skills(app, s);
+    } else if app.browser.is_some() {
         browser(app, s);
     } else if app.project.is_none() {
         projects(app, s);
@@ -63,7 +70,9 @@ pub fn draw(app: &mut App, s: &mut Screen) {
         let x = left(app, body).w + 1;
         right(app, s, Area { x, w: body.w - x, ..body });
     }
-    roles(app, s);
+    if app.skills.is_none() {
+        roles(app, s);
+    }
     bottom(app, s);
 }
 
@@ -121,13 +130,8 @@ fn header(app: &App, s: &mut Screen) {
         x = s.put(x, 1, w - 1, &format!("  {}", names.join(", ")), Style::GOOD);
     }
 
-    let mut parts = Vec::new();
-    parts.extend(app.stats.cpu.map(|c| format!("CPU {c}%")));
-    parts.extend(app.stats.memory.map(|(used, total)| format!("RAM {}/{}G", gigabytes(used), total >> 30)));
-    if let Some(g) = app.stats.gpu {
-        parts.push(format!("GPU {}%", g.busy));
-        parts.push(format!("VRAM {}/{}G", gigabytes(g.used), g.total >> 30));
-    }
+    let servers: usize = app.overview.cards.iter().filter(|c| c.up.is_some()).map(|c| c.card.name.len() + 17).sum();
+    let parts = system(&app.stats, w.saturating_sub(12 + servers));
     let mut x = label(s, 2, " SYSTEM    ");
     x = s.put(x, 2, w - 1, &parts.join("  ·  "), Style::TEXT);
     let mut dot = if parts.is_empty() { "" } else { "  ·  " };
@@ -140,6 +144,12 @@ fn header(app: &App, s: &mut Screen) {
     let mut needs = Vec::new();
     for p in &app.overview.projects {
         needs.extend(p.blocked.iter().map(|c| (format!("{} in {} needs your answer", capital(c), p.project.name), Style::ASK)));
+    }
+    let waiting: Vec<_> = app.overview.skills.iter().filter(|s| s.waiting.is_some()).collect();
+    match waiting[..] {
+        [] => {}
+        [one] => needs.push((format!("the skill {} waits for your approval (s)", one.name), Style::ASK)),
+        _ => needs.push((format!("{} skills wait for your approval (s)", waiting.len()), Style::ASK)),
     }
     let off = app.overview.cards.iter().filter(|c| c.up == Some(false));
     needs.extend(off.map(|c| (format!("{}'s model server isn't answering", capital(&c.card.name)), Style::BAD)));
@@ -167,6 +177,33 @@ fn project_window(row: usize, rows: usize, height: usize) -> (usize, usize) {
 pub fn project_at(row: usize, rows: usize, height: usize, y: usize) -> Option<usize> {
     let (first, fits) = project_window(row, rows, height);
     y.checked_sub(LIST_TOP).map(|y| y / LIST_ROW).filter(|at| *at < fits).map(|at| first + at).filter(|at| *at < rows)
+}
+
+/// The computer's numbers, with as much about each graphics card as there's room for.
+fn system(stats: &Stats, room: usize) -> Vec<String> {
+    let percent = |busy: Option<u64>| busy.map_or("?".into(), |b| format!("{b}%"));
+    let mut parts = Vec::new();
+    parts.extend(stats.cpu.map(|c| format!("CPU {c}%")));
+    let ours = stats.ours.map_or(String::new(), |b| {
+        format!("bobs {}, all ", if b < 1 << 30 { format!("{}M", b >> 20) } else { format!("{}G", gigabytes(b)) })
+    });
+    parts.extend(stats.memory.map(|(used, total)| format!("RAM {ours}{}/{}G", gigabytes(used), total >> 30)));
+    let gpus = &stats.gpus;
+    let number = |i: usize| if gpus.len() > 1 { i.to_string() } else { String::new() };
+    let memory = |(used, total): (u64, u64)| format!("{}/{}G", gigabytes(used), total >> 30);
+    let each = gpus.iter().enumerate().map(|(i, g)| {
+        let memory = g.memory.map_or(String::new(), |m| format!(" {}", memory(m)));
+        format!("GPU{} {}{memory}", number(i), percent(g.busy))
+    });
+    let loads = gpus.iter().map(|g| percent(g.busy)).collect::<Vec<_>>().join(" ");
+    let loads = (!gpus.is_empty()).then(|| format!("{} {loads}", if gpus.len() > 1 { "GPUs" } else { "GPU" }));
+    let together = gpus.iter().filter_map(|g| g.memory).reduce(|a, b| (a.0 + b.0, a.1 + b.1)).map(|m| format!("VRAM {}", memory(m)));
+    // The first that fits, or else the shortest.
+    let ways = [each.collect(), loads.clone().into_iter().chain(together).collect(), loads.into_iter().collect::<Vec<_>>()];
+    let fits = |way: &Vec<String>| text_width(&[&parts[..], &way[..]].concat().join("  ·  ")) <= room;
+    let way = ways.iter().find(|w| fits(w)).unwrap_or(&ways[2]).clone();
+    parts.extend(way);
+    parts
 }
 
 fn projects(app: &App, s: &mut Screen) {
@@ -647,6 +684,7 @@ fn bottom(app: &App, s: &mut Screen) {
             Typing::NewProject => " folder for the new project ❯ ".into(),
             Typing::ExistingProject => " folder to add ❯ ".into(),
             Typing::Card => " server address (Ctrl+V pastes) ❯ ".into(),
+            Typing::Skills => " folder or git address with skills ❯ ".into(),
             Typing::Context => " add its context size in tokens ❯ ".into(),
         };
         let x = s.put(0, y, w, &label, Style::ACCENT);
@@ -669,14 +707,40 @@ fn bottom(app: &App, s: &mut Screen) {
         s.put(0, y, w, &format!(" {} ", clip(text, w.saturating_sub(3))), if good { Style::FLASH } else { Style::WARN });
         return;
     }
-    let keys: &[(&str, &str)] = if app.browser.is_some() {
+    let keys: &[(&str, &str)] = if let Some(skills) = &app.skills {
+        match (&skills.open, &skills.offers) {
+            (Some(open), _) if open.skill.waiting.is_some() => {
+                &[("y", "share it"), ("n", "throw it away"), ("↑↓ PgUp/Dn", "scroll"), ("Esc", "decide later")]
+            }
+            (Some(_), _) => &[("↑↓ PgUp/Dn", "scroll"), ("Esc", "back")],
+            (None, Some(_)) => &[("↑↓", "select"), ("⏎", "read it"), ("Esc", "back")],
+            _ if app.project.is_some() => &[
+                ("↑↓", "select"),
+                ("Space", "on/off here"),
+                ("a", "all on/off"),
+                ("⏎", "read or add"),
+                ("r", "remove everywhere"),
+                ("Esc", if skills.starting { "done" } else { "back" }),
+                ("q", "quit"),
+            ],
+            _ => &[("↑↓", "select"), ("⏎", "read or add"), ("r", "remove"), ("Esc", "back"), ("q", "quit")],
+        }
+    } else if app.browser.is_some() {
         &[("↑↓", "select"), ("⏎", "open"), ("←", "up"), ("a-z", "jump"), ("/", "type or paste a path"), ("Esc", "back")]
     } else if app.roles.is_some() {
         &[("↑↓", "select"), ("Space", "tick"), ("←→ 0-9", "priority"), ("⏎", "save"), ("Esc", "cancel")]
     } else if app.picker.is_some() {
         &[("↑↓", "select"), ("⏎", "add or switch on/off"), ("r", "look again"), ("Esc", "done"), ("q", "quit")]
     } else if app.project.is_none() {
-        &[("↑↓", "select"), ("⏎", "open"), ("a", "open a folder"), ("n", "new folder"), ("r", "remove from list"), ("q", "quit")]
+        &[
+            ("↑↓", "select"),
+            ("⏎", "open"),
+            ("a", "open a folder"),
+            ("n", "new folder"),
+            ("s", "skills"),
+            ("r", "remove from list"),
+            ("q", "quit"),
+        ]
     } else if app.narrow() {
         &[
             ("↑↓", "select"),
@@ -684,6 +748,7 @@ fn bottom(app: &App, s: &mut Screen) {
             ("v", "chat"),
             ("p", "activity"),
             ("e", "roles"),
+            ("s", "skills"),
             ("x", "stop"),
             ("a", "add"),
             ("Esc", "back"),
@@ -699,6 +764,7 @@ fn bottom(app: &App, s: &mut Screen) {
             ("c", "clear"),
             ("a", "add card"),
             ("e", "roles"),
+            ("s", "skills"),
             ("o", "on/off"),
             ("r", "remove"),
             ("Esc", "projects"),

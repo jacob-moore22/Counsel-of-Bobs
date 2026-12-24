@@ -7,6 +7,7 @@ use crate::board::{Member, Message, start};
 use crate::work::Job;
 use bobs_proto::{EndState, Role, What, valid_name};
 use std::collections::BTreeSet;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -64,16 +65,27 @@ impl Job {
             let works = matches!(choice, Ok((Role::Worker, _)));
             if works { &mut workers } else { &mut lookers }.push((i, hand, choice));
         }
-        let have_done = |(i, hand, choice): (usize, Hand, Choice)| {
+        // `picking` is dropped once a card is picked, so the next piece of work can pick from the rest.
+        let have_done = |(i, hand, choice): (usize, Hand, Choice), picking: &mut Option<Sender<()>>| {
             let report = match choice {
-                Ok((role, cards)) => self.have_done(&hand, role, cards),
+                Ok((role, cards)) => self.have_done(&hand, role, cards, picking),
                 Err(why) => Report { who: hand.to, text: why },
             };
             (i, report)
         };
         let mut reports = thread::scope(|scope| {
-            let mut all = vec![scope.spawn(move || workers.into_iter().map(have_done).collect::<Vec<_>>())];
-            all.extend(lookers.into_iter().map(|l| scope.spawn(move || vec![have_done(l)])));
+            let groups = [workers].into_iter().chain(lookers.into_iter().map(|l| vec![l]));
+            let start = |group: Vec<_>| {
+                let (picking, picked) = channel();
+                let work = move || {
+                    let mut picking = Some(picking);
+                    group.into_iter().map(|one| have_done(one, &mut picking)).collect::<Vec<_>>()
+                };
+                let thread = scope.spawn(work);
+                let _ = picked.recv();
+                thread
+            };
+            let all: Vec<_> = groups.map(start).collect();
             let none =
                 || vec![(usize::MAX, Report { who: "bobs".into(), text: "This failed because of a mistake in bobs itself.".into() })];
             all.into_iter().flat_map(|t| t.join().unwrap_or_else(|_| none())).collect::<Vec<_>>()
@@ -111,7 +123,7 @@ impl Job {
     }
 
     /// Give the work to the first free card. If that one fails, the next one gets it.
-    fn have_done(&self, hand: &Hand, role: Role, mut left: Vec<Member>) -> Report {
+    fn have_done(&self, hand: &Hand, role: Role, mut left: Vec<Member>, picking: &mut Option<Sender<()>>) -> Report {
         let (mut task, mut waited, mut failed) = (hand.task.clone(), false, Vec::new());
         while !left.is_empty() && !self.stop.is_stopped() {
             let started = {
@@ -127,13 +139,14 @@ impl Job {
                         // Only the lead's own right to change things can be passed on.
                         helps: Some((self.card.name.clone(), role, role == Role::Worker && self.turn.changes)),
                     };
-                    let started = start(&self.paths, &self.place, &mut open, &member, &[], false, message).map(|s| {
+                    let started = start(&self.home, &self.place, &mut open, &member, &[], false, message).map(|s| {
                         let stop = open.active(s.run).map(|a| a.stop.clone());
                         (open.watch(vec![s.run], after), stop)
                     });
                     (member, started)
                 })
             };
+            drop(picking.take());
             let Some((member, started)) = started else {
                 if !waited {
                     waited = true;
@@ -178,7 +191,7 @@ impl Job {
         self.worked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn note(&self, text: String) {
+    pub fn note(&self, text: String) {
         self.event(What::Note { text });
     }
 }

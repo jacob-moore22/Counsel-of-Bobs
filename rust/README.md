@@ -54,7 +54,8 @@ bobs
 
 1. Choose **Open an existing folder** and find your project, or **Make a new folder**. A project you have in git is best, because then you can undo anything.
 2. The board shows the agents and models it found on this computer. Press Enter on each one you want, then Esc. For another server, choose the last row and type or paste its address.
-3. Pick a card with the arrow keys, press Enter and write to it. `p` shows live what everyone is doing.
+3. Choose which skills the agents should use in this project, then Esc. All are on at first.
+4. Pick a card with the arrow keys, press Enter and write to it. `p` shows live what everyone is doing.
 
 The first card you add is the lead. `q` closes the board and the work goes on; `bobs shutdown` stops everything.
 
@@ -69,6 +70,7 @@ The first card you add is the lead. `q` closes the board and the work goes on; `
 - **The Everyone chat.** All cards answer at the same time. The lead does what you ask for, or hands it out.
 - **Roles and priority**, for each project (`e`). There's one lead. The others can be worker, researcher and reviewer in any mix.
 - **Handing out work.** The lead gives work to a role, and the free card with the lowest priority number gets it. If that card fails, the next one takes over. Nobody reviews their own work if someone else can.
+- **Skills that all agents share**, in every project (`s`). Agents pick the ones that fit, and can make new ones, which you read and approve. You choose which are on when you start a project.
 - **Live activity** (`p`). What each agent is doing, its commands and their output as they run, and tokens per second.
 - **Safe side by side.** Only one agent changes a project at a time. Others can look and answer meanwhile.
 - **A sandbox for your own models.** They can change the project and nothing else.
@@ -87,11 +89,12 @@ What each kind of agent can reach:
 
 - Agents run commands and change files without asking first.
 - Claude Code and Codex use your own accounts, and send what they work on to those companies. Your own models don't.
+- A skill steers every agent that reads it, and Claude Code runs a skill's scripts with your permissions. So read one before you approve it. Skills are stored in `skills/` in this repo: **once you push it, anyone who can see the repo can read them**.
 - Git hooks and settings are protected from your own models in repos that exist when a run starts. You get a note if a run makes a new repo.
 
 ## Not there yet
 
-- Plans with several steps that the board keeps track of, and job packs. The lead can hand out work, but it decides how by itself.
+- Plans with several steps that the board keeps track of. The lead can hand out work, but it decides how by itself.
 - Project memory shared by all agents.
 - Importing cards and chats from the Python version.
 - Sharing models with other people.

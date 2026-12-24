@@ -63,7 +63,7 @@ fn shell(command: &str) -> Reply {
 }
 
 fn turn(ask: &str) -> Turn {
-    Turn { about: "You are qwen.".into(), ask: ask.into(), changes: true }
+    Turn { about: "You are qwen.".into(), ask: ask.into(), changes: true, ..Turn::default() }
 }
 
 type OnEvent = Box<dyn Fn(&What, &Stop)>;

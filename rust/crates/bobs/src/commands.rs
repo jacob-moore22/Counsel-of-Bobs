@@ -2,7 +2,7 @@
 
 use crate::client::{Client, Replies};
 use crate::show::Show;
-use crate::{daemon, doctor};
+use crate::{daemon, doctor, skills};
 use bobs_proto::{
     Card, CardKind, EndState, ModelServer, Overview, Project, ProjectState, Reply, Request, Role, Seat, Subscription, What, printable,
 };
@@ -17,6 +17,7 @@ bobs - AI agents that work on your projects
   bobs [PROJECT]                     open the board (in a project's folder: that project)
 
   bobs project add FOLDER [NAME]     add a project
+       [--skills A,B]                only these skills are on in it; none switches all off
   bobs project remove NAME           forget it; its files and history stay
   bobs projects                      list them
   bobs card add claude [NAME]        add Claude Code, on your own plan
@@ -30,6 +31,16 @@ bobs - AI agents that work on your projects
   bobs role CARD ROLE[,ROLE]         change that: lead, worker, researcher, reviewer
        [--priority N] [--project P]  the lowest number gets the lead's work first
 
+  bobs skills                        the skills that all agents share, and those that wait for you
+  bobs skill show NAME               read one
+  bobs skill add PLACE [NAME...]     add from 'installed', a folder or a git address; without names: list them
+  bobs skill approve NAME            read one that waits, and share it with all projects
+  bobs skill reject NAME             throw one away that waits
+  bobs skill remove NAME             take one away from all agents
+  bobs skill on|off NAME...          use skills in a project or not; all are on at first
+       [--project P]
+  bobs skill folder [PATH]           where they are, or keep them somewhere else
+
   bobs send CARD MESSAGE...          give a card something to do, and watch; 'everyone' asks all of them
        [--project P] [--fresh] [--detach]
   bobs watch [--run N] [--all]       watch a project
@@ -40,7 +51,7 @@ bobs - AI agents that work on your projects
   bobs shutdown                      stop everything, and the daemon
 
 Without --project, it's the project whose folder you're in. Ctrl-C only stops watching; the work goes on.
-Put -- before a message that starts with --.";
+Put -- before a message that starts with --. To have a skill used, name it in the message, such as /research.";
 
 type Done = Result<ExitCode, String>;
 
@@ -73,6 +84,8 @@ pub fn run(arguments: &[String]) -> Done {
                 println!("{}  {}{}", c.card.name, printable(&c.card.runs_on()), printable(&place));
             }
         }
+        ("skills", None) => skills::list(paths)?,
+        ("skill", _) => skills::run(paths, rest)?,
         ("status", None) => status(paths)?,
         ("send", _) => return send(paths, rest),
         ("watch", _) => return watch(paths, rest),
@@ -119,14 +132,14 @@ impl bobs_tui::Daemon for Client {
 }
 
 /// What came after a command: `--name value`, `--flag` and the rest.
-struct Given {
+pub struct Given {
     values: Vec<(String, String)>,
     flags: Vec<String>,
-    rest: Vec<String>,
+    pub rest: Vec<String>,
 }
 
 impl Given {
-    fn read(arguments: &[String], values: &[&str], flags: &[&str]) -> Result<Self, String> {
+    pub fn read(arguments: &[String], values: &[&str], flags: &[&str]) -> Result<Self, String> {
         let mut given = Given { values: Vec::new(), flags: Vec::new(), rest: Vec::new() };
         let mut all = arguments.iter();
         while let Some(argument) = all.next() {
@@ -160,7 +173,7 @@ impl Given {
     }
 
     /// The project that was named, or the one this folder is in.
-    fn project(&self, client: &Client) -> Result<String, String> {
+    pub fn project(&self, client: &Client) -> Result<String, String> {
         if let Some(name) = self.value("project") {
             return Ok(name.into());
         }
@@ -169,12 +182,12 @@ impl Given {
 }
 
 /// The project that the current folder is in.
-fn here(projects: &[ProjectState]) -> Option<String> {
+pub fn here(projects: &[ProjectState]) -> Option<String> {
     let here = std::env::current_dir().and_then(|d| d.canonicalize()).ok()?;
     projects.iter().find(|p| here.starts_with(&p.project.folder)).map(|p| p.project.name.clone())
 }
 
-fn overview(client: &Client) -> Result<Overview, String> {
+pub fn overview(client: &Client) -> Result<Overview, String> {
     match client.ask(&Request::Overview { follow: false })? {
         Reply::Overview(overview) => Ok(overview),
         _ => Err("the daemon gave a strange answer".into()),
@@ -223,7 +236,7 @@ fn simple(paths: Paths, arguments: &[String], request: impl Fn(String) -> Reques
 }
 
 fn add_project(paths: Paths, arguments: &[String]) -> Result<(), String> {
-    let given = Given::read(arguments, &[], &[])?;
+    let given = Given::read(arguments, &["skills"], &[])?;
     given.no_more(2)?;
     let folder = given.rest.first().ok_or("which folder?")?;
     let folder = Path::new(folder).canonicalize().map_err(|e| format!("{folder}: {e}"))?;
@@ -231,13 +244,23 @@ fn add_project(paths: Paths, arguments: &[String]) -> Result<(), String> {
         Some(name) => name.clone(),
         None => folder.file_name().unwrap_or_default().to_string_lossy().to_lowercase().replace([' ', '.'], "-"),
     };
-    let project = Project {
+    let mut project = Project {
         name,
         folder: folder.to_str().ok_or("the folder's name isn't valid text")?.into(),
         off: Vec::new(),
         seats: Default::default(),
+        skills_off: Vec::new(),
     };
-    Client::start(paths)?.ask(&Request::AddProject { project: project.clone(), create: false })?;
+    let client = Client::start(paths)?;
+    if let Some(wanted) = given.value("skills") {
+        let wanted: Vec<_> = wanted.split(',').map(str::trim).filter(|s| !matches!(*s, "" | "none")).collect();
+        let all: Vec<_> = overview(&client)?.skills.into_iter().filter(|s| s.waiting.is_none()).map(|s| s.name).collect();
+        if let Some(name) = wanted.iter().find(|w| !all.iter().any(|s| s == *w)) {
+            return Err(format!("there's no shared skill {name}"));
+        }
+        project.skills_off = all.into_iter().filter(|s| !wanted.contains(&s.as_str())).collect();
+    }
+    client.ask(&Request::AddProject { project: project.clone(), create: false })?;
     println!("added {}", project.name);
     Ok(())
 }

@@ -43,6 +43,10 @@ impl Claude<'_> {
         } else {
             command.args(["--tools", LOOK, "--allowedTools", LOOK]);
         }
+        if let Some(skills) = &turn.skills {
+            // This goes for all its ways to change files. The two slashes mean that it's a full path.
+            command.arg("--disallowedTools").arg(format!("Edit(/{}/**)", skills.display()));
+        }
         if let Some(model) = &self.settings.model {
             command.args(["--model", model]);
         }
