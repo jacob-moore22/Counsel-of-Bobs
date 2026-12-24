@@ -1,14 +1,16 @@
 //! Draws the board. It changes nothing but the scroll limits, which depend on the size of the screen.
 
-use crate::app::{App, Choice, Typing};
+use crate::app::{App, Choice, Scroll, Typing};
 use crate::browse::Row;
 use crate::model::{Action, From, Kind, Live};
 use crate::screen::{Screen, Style, clip, text_width};
 use crate::system::Stats;
 use crate::term::Local;
 use crate::text::{Line, layout};
-use bobs_proto::{CardKind, EVERYONE, EndState, Found, ProjectState, Role, printable};
+use bobs_proto::{CardKind, EVERYONE, EndState, Found, JobState, ProjectState, Role, printable};
+use std::rc::Rc;
 
+mod jobs;
 mod skills;
 
 pub use skills::skill_at;
@@ -44,6 +46,10 @@ pub fn draw(app: &mut App, s: &mut Screen) {
     let body = Area { x: 0, y: HEADER, w: s.width, h: s.height - HEADER - 1 };
     if app.skills.is_some() {
         skills::skills(app, s);
+    } else if app.jobs.is_some() {
+        jobs::jobs(app, s);
+    } else if app.notes.is_some() {
+        jobs::notes(app, s);
     } else if app.browser.is_some() {
         browser(app, s);
     } else if app.project.is_none() {
@@ -70,7 +76,7 @@ pub fn draw(app: &mut App, s: &mut Screen) {
         let x = left(app, body).w + 1;
         right(app, s, Area { x, w: body.w - x, ..body });
     }
-    if app.skills.is_none() {
+    if app.skills.is_none() && app.jobs.is_none() && app.notes.is_none() {
         roles(app, s);
     }
     bottom(app, s);
@@ -144,6 +150,10 @@ fn header(app: &App, s: &mut Screen) {
     let mut needs = Vec::new();
     for p in &app.overview.projects {
         needs.extend(p.blocked.iter().map(|c| (format!("{} in {} needs your answer", capital(c), p.project.name), Style::ASK)));
+        for job in p.jobs.iter().filter(|j| j.needs_you()) {
+            let what = if job.state == JobState::NeedsYou { "needs you" } else { "was stopped" };
+            needs.push((format!("job {} in {} {what} (j)", job.id, p.project.name), Style::ASK));
+        }
     }
     let waiting: Vec<_> = app.overview.skills.iter().filter(|s| s.waiting.is_some()).collect();
     match waiting[..] {
@@ -363,8 +373,10 @@ fn picker(app: &App, s: &mut Screen) {
 }
 
 fn project_badge(p: &ProjectState) -> (String, Style) {
-    if !p.blocked.is_empty() {
-        return (format!("[NEEDS YOU: {}]", p.blocked.join(", ")), Style::ASK);
+    let jobs = p.jobs.iter().filter(|j| j.needs_you()).map(|j| format!("job {}", j.id));
+    let waits: Vec<_> = p.blocked.iter().cloned().chain(jobs).collect();
+    if !waits.is_empty() {
+        return (format!("[NEEDS YOU: {}]", waits.join(", ")), Style::ASK);
     }
     if p.running.is_empty() {
         return ("[IDLE]".into(), Style::DIM);
@@ -546,7 +558,7 @@ fn chat(app: &mut App, s: &mut Screen, a: Area) {
     let (badge, style) = badge(app, &name);
     s.put(end.saturating_sub(badge.chars().count() + 3), a.y, end, &format!(" {badge} "), style);
 
-    let (w, page) = (a.w.saturating_sub(4), a.h - 2);
+    let w = a.w.saturating_sub(4);
     let messages: Vec<_> = app.model.chat(&name).iter().filter(|m| !m.is_pass()).map(|m| m.lines(w)).collect();
     // An empty line after each message, and what's going on now at the end.
     let mut tail: Vec<Line> = Vec::new();
@@ -563,11 +575,17 @@ fn chat(app: &mut App, s: &mut Screen, a: Area) {
         };
         tail.extend(layout(hint, w, Style::DIM));
     }
+    scrolled(s, a, &messages, &tail, &mut app.scroll);
+}
+
+/// Messages in a frame, with an empty line after each, and what's going on now at the end.
+fn scrolled(s: &mut Screen, a: Area, messages: &[Rc<Vec<Line>>], tail: &[Line], scroll: &mut Scroll) {
+    let (end, page) = (a.right() - 1, a.h - 2);
     let total = messages.iter().map(|m| m.len() + 1).sum::<usize>() + tail.len();
     let total = if tail.is_empty() { total.saturating_sub(1) } else { total };
     let max = total.saturating_sub(page);
-    (app.scroll.max, app.scroll.page) = (max, page);
-    let top = app.scroll.top.unwrap_or(max).min(max);
+    (scroll.max, scroll.page) = (max, page);
+    let top = scroll.top.unwrap_or(max).min(max);
 
     let blank = Line::new();
     let mut at = 0;
@@ -577,13 +595,13 @@ fn chat(app: &mut App, s: &mut Screen, a: Area) {
         }
         at += 1;
     };
-    for m in &messages {
+    for m in messages {
         m.iter().for_each(&mut show);
         show(&blank);
     }
     tail.iter().for_each(&mut show);
     if max > 0 {
-        let (text, style) = if app.scroll.top.is_some() {
+        let (text, style) = if scroll.top.is_some() {
             (format!(" ▲ {}% ▼  End follows live ", (top * 100).checked_div(max).unwrap_or(0)), Style::FLASH)
         } else {
             (" ▼ LIVE ".into(), Style::GOOD)
@@ -613,7 +631,7 @@ fn activity(app: &App, s: &mut Screen, a: Area) {
                 let speed = agent.and_then(|a| a.speed).map_or(String::new(), |t| format!("{t} tok/s  "));
                 let facts = format!(
                     "  {speed}{}  {}  {}",
-                    if live.everyone { "everyone" } else { "own chat" },
+                    live.job.map_or(if live.everyone { "everyone" } else { "own chat" }.to_string(), |job| format!("job {job}")),
                     if changes { "can change" } else { "looks only" },
                     duration(app.now.saturating_sub(live.action_since))
                 );
@@ -684,6 +702,9 @@ fn bottom(app: &App, s: &mut Screen) {
             Typing::NewProject => " folder for the new project ❯ ".into(),
             Typing::ExistingProject => " folder to add ❯ ".into(),
             Typing::Card => " server address (Ctrl+V pastes) ❯ ".into(),
+            Typing::Job => " what's the job? ❯ ".into(),
+            Typing::Answer(job) => format!(" ▸ job {job} ❯ "),
+            Typing::Note => " note ❯ ".into(),
             Typing::Skills => " folder or git address with skills ❯ ".into(),
             Typing::Context => " add its context size in tokens ❯ ".into(),
         };
@@ -725,6 +746,22 @@ fn bottom(app: &App, s: &mut Screen) {
             ],
             _ => &[("↑↓", "select"), ("⏎", "read or add"), ("r", "remove"), ("Esc", "back"), ("q", "quit")],
         }
+    } else if let Some(jobs) = &app.jobs {
+        if jobs.open.is_some() {
+            &[("↑↓", "step"), ("PgUp/Dn", "scroll"), ("End", "follow"), ("⏎", "answer"), ("x", "stop"), ("r", "go on"), ("Esc", "back")]
+        } else {
+            &[("↑↓", "select"), ("⏎", "open"), ("n", "new job"), ("x", "stop"), ("r", "go on"), ("Esc", "back"), ("q", "quit")]
+        }
+    } else if let Some(notes) = &app.notes {
+        &[
+            ("↑↓", "select"),
+            ("⏎", "change"),
+            ("n", "new"),
+            ("p", "pin"),
+            ("r", "retire or bring back"),
+            ("u", if notes.retired { "hide retired" } else { "show retired" }),
+            ("Esc", "back"),
+        ]
     } else if app.browser.is_some() {
         &[("↑↓", "select"), ("⏎", "open"), ("←", "up"), ("a-z", "jump"), ("/", "type or paste a path"), ("Esc", "back")]
     } else if app.roles.is_some() {
@@ -748,6 +785,8 @@ fn bottom(app: &App, s: &mut Screen) {
             ("v", "chat"),
             ("p", "activity"),
             ("e", "roles"),
+            ("j", "jobs"),
+            ("m", "memory"),
             ("s", "skills"),
             ("x", "stop"),
             ("a", "add"),
@@ -764,6 +803,8 @@ fn bottom(app: &App, s: &mut Screen) {
             ("c", "clear"),
             ("a", "add card"),
             ("e", "roles"),
+            ("j", "jobs"),
+            ("m", "memory"),
             ("s", "skills"),
             ("o", "on/off"),
             ("r", "remove"),

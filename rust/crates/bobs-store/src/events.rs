@@ -1,5 +1,5 @@
 use crate::make_dir;
-use bobs_proto::{Event, RunId, What, json};
+use bobs_proto::{Event, JobId, RunId, What, json};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -69,8 +69,13 @@ impl EventLog {
 
     /// Give something that happened its number and time, and store it if its kind is kept.
     pub fn add(&mut self, run: RunId, agent: &str, everyone: bool, what: What) -> io::Result<Event> {
+        self.add_for(run, agent, everyone, None, what)
+    }
+
+    /// The same, for a job.
+    pub fn add_for(&mut self, run: RunId, agent: &str, everyone: bool, job: Option<JobId>, what: What) -> io::Result<Event> {
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let event = Event { seq: self.next_seq, time, run, agent: agent.to_string(), everyone, what };
+        let event = Event { seq: self.next_seq, time, run, agent: agent.to_string(), everyone, job, what };
         if event.what.is_stored() {
             let mut line = json::to_vec(&event)?;
             line.push(b'\n');
@@ -113,14 +118,14 @@ impl EventLog {
         self.index.iter().map(|e| e.run).max().unwrap_or(0) + 1
     }
 
-    /// Runs that never ended, with their agent and whether they were for everyone. After a restart, nobody is working on these any more.
-    pub fn unfinished(&self) -> io::Result<Vec<(RunId, String, bool)>> {
+    /// The last event of each run that never ended. After a restart, nobody is working on these any more.
+    pub fn unfinished(&self) -> io::Result<Vec<Event>> {
         let last: BTreeMap<RunId, &Entry> = self.index.iter().filter(|e| e.run != 0).map(|e| (e.run, e)).collect();
         let mut out = Vec::new();
         for e in last.into_values() {
             let event = self.read(e.seq - 1, e.seq, None, 1)?.remove(0);
             if !matches!(event.what, What::Ended { .. }) {
-                out.push((event.run, event.agent, event.everyone));
+                out.push(event);
             }
         }
         Ok(out)
@@ -208,6 +213,6 @@ mod tests {
         log.add(1, "qwen", false, text("x")).unwrap();
         log.add(2, "bob", false, text("x")).unwrap();
         log.add(1, "qwen", false, What::Ended { state: EndState::Done, text: String::new() }).unwrap();
-        assert_eq!(log.unfinished().unwrap(), [(2, "bob".to_string(), false)]);
+        assert_eq!(log.unfinished().unwrap().iter().map(|e| (e.run, e.agent.as_str())).collect::<Vec<_>>(), [(2, "bob")]);
     }
 }

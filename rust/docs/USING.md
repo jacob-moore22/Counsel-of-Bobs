@@ -32,6 +32,8 @@ Your whole home folder can't be a project, nor can a folder that overlaps with a
 | c | clear the chat. The agent forgets it; a copy stays in the history file |
 | a | add cards, or switch them on and off for this project |
 | e | roles and priority |
+| j | [jobs](#jobs) |
+| m | what the agents know about this project: its [memory](#memory) |
 | s | [skills](#skills), and which are on in this project |
 | l | make this card the lead |
 | o | switch the card on or off in this project |
@@ -102,6 +104,49 @@ Helpers do the work in their own chats, so they remember what you discussed ther
 - **If another agent is working in the project,** the card can only look, and the chat says so.
 - **[NEEDS YOU]** means a card can't go on without an answer. Write it in that chat.
 
+## Jobs
+
+A chat is best for a question or one change. For work with several parts, start a job: press `j`, then `n`, and say what you want.
+
+1. **Plan.** The lead looks at the project and splits the work into steps, each for a worker or a researcher.
+2. **Work.** Each step goes to the free card with that role and the lowest priority number. Workers go one after another; researchers can work at the same time.
+3. **Review.** If a worker did anything, a card that didn't work on it checks the result. It can send the work back twice. If there's no other card, the job goes on and the report says that nobody else checked it.
+4. **Report.** The lead tells you what was done and what's still open, and notes what's worth remembering.
+
+Enter on a job shows its steps. Up/Down selects one, and below it you see what its agent does. By default the screen follows whoever is working; End goes back to that.
+
+| If | Then |
+|---|---|
+| it has a question | it's under NEEDS YOU. Press `j`, open the job, press Enter and answer |
+| a card fails | the next card takes over, and is told to look at what's there first |
+| all cards fail | it waits for you. `r` tries them all again |
+| you press `x` | it stops. The changes so far stay. `r` goes on with it |
+| bobs crashes or the computer restarts | it goes on the next time bobs starts. The step that was cut off starts again; steps that were done don't. After three times in the same step it waits for you |
+| you use `bobs shutdown` | it stops, and `r` goes on with it |
+
+Jobs don't use the chats: agents don't see your chats in a job, nor the job in a chat. Put what they need in the job itself. You can go on chatting while a job runs, but only one agent changes the project at a time. Jobs don't commit anything to git unless you ask for that.
+
+## Memory
+
+What the agents of a project know together: facts, decisions, conventions and lessons. Each note is a small file in `.bobs/memory/` in the project.
+
+- **Who writes them.** Agents do, when you tell them to remember something or correct them, when they find out something that isn't obvious, and at the end of a job. The chat shows each note that was added. You can write notes too, with `n`.
+- **Who reads them.** Every agent in the project. It gets the pinned notes and those that share the most words with the work, about 4,000 characters in all. It can search the rest by itself.
+- **Tidying.** At the end of a job, the lead retires notes that turned out wrong or say the same as another. In a chat, tell an agent to forget something. Pinned notes stay until you unpin them.
+
+| Key | What it does |
+|---|---|
+| Up/Down | select |
+| Enter | change the text |
+| n | write a new one |
+| p | pin it: agents always get it, and can't retire it |
+| r | retire it, or bring it back |
+| u | show the retired ones too. They're kept in `.bobs/memory/retired/` |
+
+You can also edit the files yourself, or write one: any `.md` file with a name in small letters, digits and dashes works.
+
+**In git or not?** That's up to you. Commit `.bobs/memory` to share it with others who work on the project, or put `.bobs/` in `.gitignore` to keep it to yourself. Notes with something that looks like a key are refused, but bobs can't recognise every secret, so read them before you publish them.
+
 ## Skills
 
 A skill is a folder with a `SKILL.md`: instructions for one kind of work, and scripts if it needs them. It's the format that Claude Code and Codex use too. Five come with bobs: `coding`, `code-review`, `research`, `book` and `general`.
@@ -141,6 +186,11 @@ bobs send claude --fresh "New subject"        # forget the chat first
 bobs watch --all                              # everything in the project, from the start
 bobs roles                                    # who does what here
 bobs role qwen worker,reviewer --priority 5
+bobs job new "Add discounts, with tests"      # watch it until it's done or has a question
+bobs job answer 3 "Round half up"
+bobs jobs
+bobs memory
+bobs memory add --kind decision "We support Python 3.12 and newer"
 bobs status
 bobs stop qwen
 bobs doctor
@@ -157,11 +207,13 @@ A run of one agent ends after 2 hours. For your own models, one command can take
 |---|---|
 | `~/.config/bobs/` | cards and projects |
 | `~/.local/share/bobs/projects/NAME/events.jsonl` | everything that happened in a project |
+| `~/.local/share/bobs/projects/NAME/jobs/` | its jobs |
+| `.bobs/memory/` in a project | what its agents know |
 | `skills/` in this repo | the shared skills, unless you moved them |
 | `~/.local/share/bobs/skills/` | approved copies, what waits for you, and old versions |
 | `~/.local/share/bobs/daemon.log` | what the background program had to say |
 
-Nothing is stored in your projects, and in this repo only the shared skills. `BOBS_HOME=/some/folder` puts settings and data in one folder, for trying things out apart from your real setup.
+In your projects, only the memory is stored, and in this repo only the shared skills. `BOBS_HOME=/some/folder` puts settings and data in one folder, for trying things out apart from your real setup.
 
 ## If something's wrong
 

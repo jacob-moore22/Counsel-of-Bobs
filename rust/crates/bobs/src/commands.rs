@@ -2,7 +2,7 @@
 
 use crate::client::{Client, Replies};
 use crate::show::Show;
-use crate::{daemon, doctor, skills};
+use crate::{daemon, doctor, jobs, skills};
 use bobs_proto::{
     Card, CardKind, EndState, ModelServer, Overview, Project, ProjectState, Reply, Request, Role, Seat, Subscription, What, printable,
 };
@@ -30,6 +30,17 @@ bobs - AI agents that work on your projects
   bobs roles [--project P]           what each card does in a project
   bobs role CARD ROLE[,ROLE]         change that: lead, worker, researcher, reviewer
        [--priority N] [--project P]  the lowest number gets the lead's work first
+
+  bobs job new WHAT...               the lead plans it, the cards do it, and another card checks it
+       [--project P] [--detach]
+  bobs jobs                          list them
+  bobs job show|watch|stop N
+  bobs job answer N TEXT...          answer its question; it goes on with that
+  bobs job resume N [TEXT...]        go on with one that stopped or failed
+  bobs memory [--all]                what the agents know about a project; --all with what was retired
+  bobs memory add TEXT...            [--kind fact|decision|convention|lesson]
+  bobs memory edit NAME TEXT...
+  bobs memory pin|unpin|retire|restore NAME
 
   bobs skills                        the skills that all agents share, and those that wait for you
   bobs skill show NAME               read one
@@ -84,6 +95,9 @@ pub fn run(arguments: &[String]) -> Done {
                 println!("{}  {}{}", c.card.name, printable(&c.card.runs_on()), printable(&place));
             }
         }
+        ("jobs", _) => jobs::list(paths, rest)?,
+        ("job", _) => return jobs::run(paths, rest),
+        ("memory", _) => jobs::memory(paths, rest)?,
         ("skills", None) => skills::list(paths)?,
         ("skill", _) => skills::run(paths, rest)?,
         ("status", None) => status(paths)?,
@@ -156,11 +170,11 @@ impl Given {
         Ok(given)
     }
 
-    fn flag(&self, name: &str) -> bool {
+    pub fn flag(&self, name: &str) -> bool {
         self.flags.iter().any(|f| f == name)
     }
 
-    fn value(&self, name: &str) -> Option<&str> {
+    pub fn value(&self, name: &str) -> Option<&str> {
         self.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
 
@@ -168,7 +182,7 @@ impl Given {
         self.value(name).map(|v| v.parse().map_err(|_| format!("--{name} must be a number"))).transpose()
     }
 
-    fn no_more(&self, most: usize) -> Result<(), String> {
+    pub fn no_more(&self, most: usize) -> Result<(), String> {
         self.rest.get(most).map_or(Ok(()), |extra| Err(format!("what's \"{extra}\" for? Try `bobs help`")))
     }
 
@@ -300,7 +314,13 @@ fn status(paths: Paths) -> Result<(), String> {
             println!("nothing is working");
         }
         for r in running {
-            println!("{}  {} is working{} (run {})", r.project, r.agent, if r.everyone { " for everyone" } else { "" }, r.run);
+            println!(
+                "{}  {} is working{} (run {})",
+                r.project,
+                r.agent,
+                r.job.map_or(if r.everyone { " for everyone" } else { "" }.to_string(), |j| format!(" on job {j}")),
+                r.run
+            );
         }
     }
     Ok(())

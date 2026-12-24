@@ -46,7 +46,7 @@ impl Codex<'_> {
         command.args(session).arg("-");
         let prompt = format!("{}\n\n{RULES}\n\n---\n\n{}", turn.about, turn.ask);
         let mut reader = Reader { last: String::new(), failed: None, started: Instant::now() };
-        let done = run(command, self.project, &prompt, self.time, stop, &mut |line| reader.line(line, host));
+        let done = run(command, self.project, &turn.mark, &prompt, self.time, stop, &mut |line| reader.line(line, host));
         let done = done.map_err(|e| format!("Codex couldn't start: {e}"))?;
         match done.finish {
             Finish::Stopped => Ok(End::new(EndState::Stopped, "stopped")),

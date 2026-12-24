@@ -1,5 +1,6 @@
+use crate::jobs::{Jobs, Part};
 use crate::signal::Signal;
-use bobs_proto::{EVERYONE, EndState, Event, Project, ProjectState, RunId, Running, Stop, What};
+use bobs_proto::{EVERYONE, EndState, Event, JobId, Project, ProjectState, RunId, Running, Stop, What};
 use bobs_store::{EventLog, Paths};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -21,6 +22,7 @@ pub struct Open {
     pub log: EventLog,
     pub running: Vec<Active>,
     pub known: Known,
+    pub jobs: Jobs,
     watchers: Vec<Watcher>,
     signal: Arc<Signal>,
 }
@@ -29,6 +31,8 @@ pub struct Active {
     pub run: RunId,
     pub card: String,
     pub everyone: bool,
+    /// Set if it works for a job. Then it belongs to no chat.
+    pub part: Option<Part>,
     pub changes: bool,
     pub stop: Stop,
     /// Messages it hasn't seen yet.
@@ -71,6 +75,9 @@ pub struct Watching {
 impl Known {
     fn note(&mut self, event: &Event) {
         self.last = event.time;
+        if event.job.is_some() {
+            return;
+        }
         let key = (event.agent.clone(), event.everyone);
         match &event.what {
             // The team's own talk is in the lead's memory already, and isn't the owner's word.
@@ -118,15 +125,23 @@ impl Known {
     }
 }
 
+/// What the processes of a run carry.
+pub fn mark(paths: &Paths, project: &str, run: RunId) -> String {
+    format!("{}#{run}", paths.project(project).display())
+}
+
 impl Place {
     pub fn open(project: Project, paths: &Paths, signal: Arc<Signal>) -> io::Result<Self> {
         let mut known = Known::default();
         let mut log = EventLog::open(&paths.events(&project.name), |event| known.note(event))?;
-        for (run, agent, everyone) in log.unfinished()? {
+        let unfinished = log.unfinished()?;
+        bobs_agents::end_leftovers(&unfinished.iter().map(|e| mark(paths, &project.name, e.run)).collect::<Vec<_>>());
+        for Event { run, agent, everyone, job, .. } in unfinished {
             let text = "bobs was closed while this was running".into();
-            known.note(&log.add(run, &agent, everyone, What::Ended { state: EndState::Error, text })?);
+            known.note(&log.add_for(run, &agent, everyone, job, What::Ended { state: EndState::Error, text })?);
         }
-        Ok(Place { open: Mutex::new(Open { project, log, running: Vec::new(), known, watchers: Vec::new(), signal }) })
+        let jobs = Jobs::open(paths.jobs(&project.name))?;
+        Ok(Place { open: Mutex::new(Open { jobs, project, log, running: Vec::new(), known, watchers: Vec::new(), signal }) })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Open> {
@@ -141,6 +156,7 @@ impl Open {
             agent: a.card.clone(),
             run: a.run,
             everyone: a.everyone,
+            job: a.part.as_ref().map(|p| p.job),
             changes: a.changes,
         });
         let blocked = self.known.blocked.iter().map(|(card, everyone)| if *everyone { EVERYONE } else { card }.to_string());
@@ -149,6 +165,7 @@ impl Open {
             project: self.project.clone(),
             running: running.collect(),
             blocked: blocked.into_iter().collect(),
+            jobs: self.jobs.list(),
             last: self.known.last,
         }
     }
@@ -158,12 +175,17 @@ impl Open {
     }
 
     pub fn busy(&mut self, card: &str, everyone: bool) -> Option<&mut Active> {
-        self.running.iter_mut().find(|a| a.card == card && a.everyone == everyone)
+        self.running.iter_mut().find(|a| a.card == card && a.everyone == everyone && a.part.is_none())
     }
 
     /// Store an event and pass it on.
     pub fn add(&mut self, run: RunId, agent: &str, everyone: bool, what: What) -> io::Result<()> {
-        let event = self.log.add(run, agent, everyone, what)?;
+        let job = self.running.iter().find(|a| a.run == run).and_then(|a| a.part.as_ref()).map(|p| p.job);
+        self.put(run, agent, everyone, job, what)
+    }
+
+    fn put(&mut self, run: RunId, agent: &str, everyone: bool, job: Option<JobId>, what: What) -> io::Result<()> {
+        let event = self.log.add_for(run, agent, everyone, job, what)?;
         self.known.note(&event);
         self.watchers.retain(|w| !w.wants(run) || w.to.try_send(event.clone()).is_ok());
         Ok(())
@@ -172,8 +194,12 @@ impl Open {
     pub fn end(&mut self, run: RunId, state: EndState, text: &str) {
         let Some(at) = self.running.iter().position(|a| a.run == run) else { return };
         let active = self.running.remove(at);
-        if let Err(e) = self.add(run, &active.card, active.everyone, What::Ended { state, text: text.into() }) {
+        let job = active.part.as_ref().map(|p| p.job);
+        if let Err(e) = self.put(run, &active.card, active.everyone, job, What::Ended { state, text: text.into() }) {
             eprintln!("couldn't store the end of run {run}: {e}");
+        }
+        if let Some(part) = &active.part {
+            self.jobs.ended(part, &active.card, state, text);
         }
         // Whoever only watched this has everything there will ever be.
         let running = &self.running;

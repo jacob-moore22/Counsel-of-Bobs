@@ -4,6 +4,7 @@ mod client;
 mod commands;
 mod daemon;
 mod doctor;
+mod jobs;
 mod show;
 mod skills;
 

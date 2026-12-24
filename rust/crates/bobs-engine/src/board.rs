@@ -1,10 +1,12 @@
-use crate::place::{Active, Open, Place, Watching};
-use crate::{Signal, prompt, work};
+use crate::jobs::Part;
+use crate::place::{Active, Open, Place, Watching, mark};
+use crate::{Signal, jobs, plan, prompt, work};
 use bobs_agents::{Turn, find};
+use bobs_memory::Memory;
 use bobs_models::OpenAiServer;
 use bobs_proto::{
-    Card, CardKind, CardState, EVERYONE, EndState, Event, Offered, Overview, Project, Role, RunId, Running, Seat, Started, Stop, What,
-    valid_name,
+    Card, CardKind, CardState, EVERYONE, EndState, Event, Job, JobId, JobState, MemoryChange, MemoryEntry, Offered, Overview, Project,
+    Role, RunId, Running, Seat, Started, StepKind, Stop, What, valid_name,
 };
 use bobs_skills::Library;
 use bobs_store::{Paths, make_dir, read_json, write_json};
@@ -20,6 +22,23 @@ use std::time::{Duration, Instant};
 pub struct Home {
     pub paths: Paths,
     pub skills: Library,
+    /// The same list as the board's, for jobs that are going on.
+    cards: Mutex<Vec<Card>>,
+    pub signal: Arc<Signal>,
+}
+
+impl Home {
+    fn cards(&self) -> MutexGuard<'_, Vec<Card>> {
+        self.cards.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The cards that are switched on in a project, as things are now.
+    pub fn team(&self, place: &Place) -> Vec<Member> {
+        let cards = self.cards().clone();
+        let open = place.lock();
+        let member = |c: Card| Member { seat: open.project.seat(&c), card: c };
+        cards.into_iter().filter(|c| !open.project.off.contains(&c.name)).map(member).collect()
+    }
 }
 
 pub struct Board {
@@ -66,7 +85,15 @@ impl Board {
             }
             projects.insert(project.name.clone(), Arc::new(Place::open(project, &paths, signal.clone())?));
         }
-        let home = Arc::new(Home { skills: Library::open(&paths)?, paths });
+        let home = Home { skills: Library::open(&paths)?, paths, cards: Mutex::new(Vec::clone(&cards)), signal: signal.clone() };
+        let home = Arc::new(home);
+        // What was going on when bobs was cut off goes on.
+        for place in projects.values() {
+            let mut open = place.lock();
+            for id in open.jobs.active() {
+                jobs::drive(&home, place, &mut open, id);
+            }
+        }
         Ok(Board { home, state: Mutex::new(State { cards, up: BTreeMap::new(), projects, closing: false }), signal })
     }
 
@@ -130,6 +157,7 @@ impl Board {
     /// Store a changed list of cards, and use it only if that worked.
     fn set_cards(&self, state: &mut State, cards: Vec<Card>) -> Result<(), String> {
         write_json(&self.home.paths.cards(), &cards).map_err(|e| e.to_string())?;
+        self.home.cards().clone_from(&cards);
         state.cards = cards;
         self.signal.raise();
         Ok(())
@@ -178,7 +206,11 @@ impl Board {
     pub fn remove_project(&self, name: &str) -> Result<(), String> {
         let mut state = self.state();
         let place = state.place(name)?;
-        if !place.lock().running.is_empty() {
+        let idle = {
+            let open = place.lock();
+            open.running.is_empty() && open.jobs.driven.is_empty()
+        };
+        if !idle {
             return Err("something is still working there; stop it first".into());
         }
         state.projects.remove(name);
@@ -304,7 +336,7 @@ impl Board {
         let cards: Vec<_> = cards.into_iter().map(|c| (prompt::ask(text, &open.known.news(&c.card.name, everyone)), c)).collect();
         for (i, (ask, card)) in cards.into_iter().enumerate() {
             let name = card.card.name.clone();
-            let message = Message { text, ask, repeat: i > 0, fresh, helps: None };
+            let message = Message { text, ask, repeat: i > 0, fresh, helps: None, part: None };
             let started = start(&self.home, &place, &mut open, &card, &team, everyone, message);
             match started {
                 Ok(started) => runs.push(started),
@@ -346,13 +378,93 @@ impl Board {
     /// Stop a card in its own chat, everything that works for the Everyone chat, or everything in the project.
     pub fn stop(&self, project: &str, card: Option<&str>) -> Result<(), String> {
         let place = self.state().place(project)?;
-        let fits = |a: &&Active| card.is_none_or(|c| if c == EVERYONE { a.everyone } else { a.card == c && !a.everyone });
-        let stops: Vec<_> = place.lock().running.iter().filter(fits).map(|a| a.stop.clone()).collect();
-        if stops.is_empty() {
+        let fits = |a: &&Active| {
+            let chat = |c: &str| if c == EVERYONE { a.everyone } else { a.card == c && !a.everyone };
+            card.is_none_or(|c| a.part.is_none() && chat(c))
+        };
+        let (stops, jobs) = {
+            let mut open = place.lock();
+            let jobs = if card.is_none() { open.jobs.active() } else { Vec::new() };
+            jobs.iter().for_each(|id| open.jobs.halt(*id, ""));
+            (open.running.iter().filter(fits).map(|a| a.stop.clone()).collect::<Vec<_>>(), jobs)
+        };
+        self.signal.raise();
+        if stops.is_empty() && jobs.is_empty() {
             return Err("nothing is working there".into());
         }
         stops.iter().for_each(Stop::stop); // without the lock, because stopping may have to wait for something
         Ok(())
+    }
+
+    fn job(&self, project: &str, change: impl FnOnce(&mut Open) -> Result<JobId, String>) -> Result<Job, String> {
+        let state = self.state();
+        if state.closing {
+            return Err("it's shutting down".into());
+        }
+        let place = state.place(project)?;
+        let mut open = place.lock();
+        let id = change(&mut open)?;
+        let job = open.jobs.get(id)?.clone();
+        if job.is_active() {
+            jobs::drive(&self.home, &place, &mut open, id);
+        }
+        self.signal.raise();
+        Ok(job)
+    }
+
+    /// Have the lead plan something, and the cards do it.
+    pub fn start_job(&self, project: &str, text: &str) -> Result<Job, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("say what the job is".into());
+        }
+        let place = self.state().place(project)?;
+        if self.home.team(&place).is_empty() {
+            return Err("there are no cards here to do it".into());
+        }
+        self.job(project, |open| open.jobs.add(text))
+    }
+
+    pub fn resume_job(&self, project: &str, id: JobId, answer: &str) -> Result<Job, String> {
+        self.job(project, |open| {
+            open.jobs.get(id)?;
+            open.jobs.change(id, |job| plan::resume(job, answer, jobs::now())).unwrap_or(Ok(())).map(|()| id)
+        })
+    }
+
+    pub fn stop_job(&self, project: &str, id: JobId) -> Result<(), String> {
+        let place = self.state().place(project)?;
+        let stops = {
+            let mut open = place.lock();
+            if matches!(open.jobs.get(id)?.state, JobState::Done | JobState::Stopped) {
+                return Err("it isn't going on".into());
+            }
+            open.jobs.halt(id, "");
+            jobs::stops(&open, Some(id))
+        };
+        stops.iter().for_each(Stop::stop);
+        self.signal.raise();
+        Ok(())
+    }
+
+    pub fn get_job(&self, project: &str, id: JobId) -> Result<Job, String> {
+        self.state().place(project)?.lock().jobs.get(id).cloned()
+    }
+
+    /// The project's memory, after a change by the owner if there is one.
+    pub fn memory(&self, project: &str, change: Option<MemoryChange>) -> Result<Vec<MemoryEntry>, String> {
+        let place = self.state().place(project)?;
+        let open = place.lock(); // one change at a time
+        let memory = Memory::new(Path::new(&open.project.folder));
+        match change {
+            None => {}
+            Some(MemoryChange::Add { kind, text }) => drop(memory.add(kind, &text, "you", "you")?),
+            Some(MemoryChange::Edit { name, text }) => memory.edit(&name, &text)?,
+            Some(MemoryChange::Pin { name, on }) => memory.pin(&name, on)?,
+            Some(MemoryChange::Retire { name }) => memory.retire(&name, "by you")?,
+            Some(MemoryChange::Restore { name }) => memory.restore(&name)?,
+        }
+        memory.all()
     }
 
     /// Start a chat over. The old messages stay in the project's event file.
@@ -364,7 +476,7 @@ impl Board {
             state.card(card)?;
         }
         let mut open = place.lock();
-        if open.running.iter().any(|a| a.everyone == everyone && (everyone || a.card == card)) {
+        if open.running.iter().any(|a| a.part.is_none() && a.everyone == everyone && (everyone || a.card == card)) {
             return Err("it's still working in this chat; stop it first".into());
         }
         let cards: Vec<_> = if everyone { state.cards.iter().map(|c| c.name.as_str()).collect() } else { vec![card] };
@@ -386,6 +498,12 @@ impl Board {
             state.closing = true;
             state.projects.values().cloned().collect()
         };
+        for place in &places {
+            let mut open = place.lock();
+            for id in open.jobs.active() {
+                open.jobs.halt(id, "bobs was shut down");
+            }
+        }
         let stops: Vec<_> = places.iter().flat_map(|p| p.lock().running.iter().map(|a| a.stop.clone()).collect::<Vec<_>>()).collect();
         stops.iter().for_each(Stop::stop);
         let end = Instant::now() + Duration::from_secs(10);
@@ -410,6 +528,8 @@ pub struct Message<'a> {
     pub fresh: bool,
     /// It's work from the lead: its name, the role it's for and whether it may change the project.
     pub helps: Option<(String, Role, bool)>,
+    /// It's a step of a job.
+    pub part: Option<Part>,
 }
 
 /// Begin a run, or pass the message on to the one that's there. `team` is who's in the project.
@@ -423,14 +543,15 @@ pub fn start(
     message: Message,
 ) -> Result<Started, String> {
     let card = member.card.clone();
-    let asked =
-        What::Asked { text: message.text.into(), repeat: message.repeat, by: message.helps.as_ref().map(|(lead, ..)| lead.clone()) };
+    let from = message.part.as_ref().map(|p| format!("job {}", p.job));
+    let by = message.helps.as_ref().map(|(lead, ..)| lead.clone()).or(from);
+    let asked = What::Asked { text: message.text.into(), repeat: message.repeat, by };
     let all = home.skills.usable(&open.project.name);
     let off = &open.project.skills_off;
     let usable: Vec<_> = all.iter().filter(|u| !off.contains(&u.name)).cloned().collect();
     // You can name one that's switched off. The lead can't.
     let named = prompt::named(message.text, if message.helps.is_none() { &all } else { &usable });
-    if let Some(active) = open.busy(&card.name, everyone) {
+    if let Some(active) = open.busy(&card.name, everyone).filter(|_| message.part.is_none()) {
         if active.stop.is_stopped() {
             return Err(format!("{} is just stopping; try again in a moment", card.name));
         }
@@ -445,23 +566,43 @@ pub fn start(
     // Only one at a time may change a project. In the Everyone chat only the lead does.
     let writer = open.running.iter().find(|a| a.changes).map(|a| a.card.clone());
     let lead = member.seat.has(Role::Lead);
-    let wanted = message.helps.is_none() && (!everyone || lead);
+    let wanted = message.helps.is_none() && message.part.is_none() && (!everyone || lead);
     // Whoever helps the lead gets that right from it, while the lead waits.
-    let changes = message.helps.as_ref().map_or(wanted && writer.is_none(), |(_, _, lent)| *lent);
+    let changes = match (&message.part, &message.helps) {
+        (Some(part), _) => part.changes,
+        (None, Some((_, _, lent))) => *lent,
+        (None, None) => wanted && writer.is_none(),
+    };
     let helps = message.helps.as_ref().map(|(lead, role, _)| (lead.as_str(), *role));
     let new_skills = changes.then(|| home.paths.new_skills(&open.project.name));
-    let about = prompt::about(member, &open.project, team, everyone, changes, helps);
+    let about = match &message.part {
+        Some(part) => prompt::about_step(&card.name, &open.project, part.kind, changes),
+        None => prompt::about(member, &open.project, team, everyone, changes, helps),
+    };
+    let memory = prompt::memory(&open.project, message.text, message.part.as_ref().map(|p| p.kind));
+    // A plan and a report have a form of their own.
+    let picks = !message.part.as_ref().is_some_and(|p| matches!(p.kind, StepKind::Plan | StepKind::Finish));
+    let run = open.log.next_run();
     let turn = Turn {
-        about: about + &prompt::skills(&usable, &home.skills.approved(), new_skills.as_deref()),
-        ask: message.ask + &if named.is_empty() && (!everyone || lead) { prompt::remind(&usable) } else { named },
+        mark: mark(&home.paths, &open.project.name, run),
+        about: about + &memory + &prompt::skills(&usable, &home.skills.approved(), new_skills.as_deref()),
+        ask: message.ask + &if named.is_empty() && (!everyone || lead) && picks { prompt::remind(&usable) } else { named },
         changes,
         skills: Some(home.skills.approved()),
         new_skills,
     };
     let skills = all.into_iter().map(|u| u.path).filter(|p| !p.starts_with(home.skills.approved())).collect();
     let helpers = team.iter().filter(|m| lead && m.card.name != card.name).cloned().collect();
-    let (name, run, stop) = (card.name.clone(), open.log.next_run(), Stop::new());
-    open.running.push(Active { run, card: name.clone(), everyone, changes, stop: stop.clone(), inbox: Vec::new() });
+    let (name, stop) = (card.name.clone(), Stop::new());
+    open.running.push(Active {
+        run,
+        card: name.clone(),
+        everyone,
+        part: message.part.clone(),
+        changes,
+        stop: stop.clone(),
+        inbox: Vec::new(),
+    });
     let job = work::Job {
         place: place.clone(),
         project: open.project.clone(),
@@ -470,6 +611,7 @@ pub fn start(
         everyone,
         turn,
         fresh: message.fresh,
+        part: message.part,
         stop,
         home: home.clone(),
         helpers,

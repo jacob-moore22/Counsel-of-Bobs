@@ -41,10 +41,38 @@ pub struct Done {
     pub errors: String,
 }
 
+/// The environment variable that says which run a process belongs to.
+const RUN: &str = "BOBS_RUN";
+
+/// End what's left of runs that a daemon was killed in, so it can't go on next to whoever takes over.
+/// Only processes that carry one of these marks are touched. A run that ends normally leaves nothing.
+pub fn end_leftovers(marks: &[String]) {
+    let marks: Vec<_> = marks.iter().map(|m| format!("{RUN}={m}").into_bytes()).collect();
+    let ours = |pid: &libc::pid_t| {
+        let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        environment.split(|b| *b == 0).any(|v| marks.iter().any(|m| m == v))
+    };
+    let end = Instant::now() + GRACE;
+    while !marks.is_empty() && Instant::now() < end {
+        let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        let pids = all.filter_map(|e| e.file_name().to_str()?.parse().ok());
+        let left: Vec<libc::pid_t> = pids.filter(|pid| u32::try_from(*pid) != Ok(std::process::id()) && ours(pid)).collect();
+        if left.is_empty() {
+            return;
+        }
+        for pid in left {
+            // SAFETY: a plain system call, on a process that was just seen to belong to one of these runs.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        thread::sleep(Duration::from_millis(10)); // then look again: it may have started another one meanwhile
+    }
+}
+
 /// Run `command` in `folder` with `input`, and give every line of JSON it prints to `line`.
 pub fn run(
     mut command: Command,
     folder: &Path,
+    mark: &str,
     input: &str,
     time: Duration,
     stop: &Stop,
@@ -58,7 +86,7 @@ pub fn run(
             command.env_remove(&name);
         }
     }
-    command.current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    command.env(RUN, mark).current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     // SAFETY: the closure only makes one system call, which is allowed between fork and exec, and touches no memory.
     unsafe {
         command.pre_exec(|| {

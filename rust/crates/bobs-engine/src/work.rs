@@ -1,5 +1,6 @@
 use crate::board::{Home, Member};
 use crate::hand;
+use crate::jobs::Part;
 use crate::place::Place;
 use bobs_agents::{Claude, Codex, End, Host, NativeLoop, Settings, Turn};
 use bobs_models::{Message, OpenAiServer};
@@ -27,6 +28,8 @@ pub struct Job {
     pub everyone: bool,
     pub turn: Turn,
     pub fresh: bool,
+    /// Set if it's a step of a job.
+    pub part: Option<Part>,
     pub stop: Stop,
     pub home: Arc<Home>,
     /// Skills it can use that only this project has.
@@ -57,6 +60,9 @@ impl Job {
                 self.fresh = false;
                 kept = Some(end.text);
                 continue;
+            }
+            if matches!(end.state, EndState::Done | EndState::Blocked) {
+                self.take_notes(&mut end.text);
             }
             let hands = if self.helpers.is_empty() || end.state != EndState::Done { Vec::new() } else { hand::read(&end.text) };
             if !hands.is_empty() && !self.stop.is_stopped() {
@@ -95,7 +101,11 @@ impl Job {
     }
 
     fn once(&self) -> Result<End, String> {
-        let file = self.home.paths.conversation(&self.project.name, &self.card.name, self.everyone);
+        let (paths, project, card) = (&self.home.paths, &self.project.name, &self.card.name);
+        let file = match &self.part {
+            Some(part) => paths.step(project, part.job, &part.step, card),
+            None => paths.conversation(project, card, self.everyone),
+        };
         let host = Recorder { job: self, file };
         let folder = Path::new(&self.project.folder);
         if !folder.is_dir() {
@@ -117,7 +127,8 @@ impl Job {
         let conversation: Vec<Message> =
             if self.fresh { Vec::new() } else { read_json(&host.file).map_err(|e| e.to_string())?.unwrap_or_default() };
         let model = OpenAiServer::new(server).map_err(|e| e.to_string())?;
-        let private = self.home.paths.sandbox_home(&self.project.name, &self.card.name, self.everyone);
+        let (paths, project, card) = (&self.home.paths, &self.project.name, &self.card.name);
+        let private = if self.part.is_some() { paths.job_home(project, card) } else { paths.sandbox_home(project, card, self.everyone) };
         let rules = Rules { frozen: !self.turn.changes, ..Rules::default() };
         let sandbox = Sandbox::new(folder, &private, rules).map_err(|e| format!("the sandbox can't start: {e}"))?;
         let settings = Settings {

@@ -4,8 +4,8 @@ use crate::keys::Key;
 use crate::model::tests::{asked, ended, event, text, tool};
 use crate::system::Gpu;
 use bobs_proto::{
-    Card, CardState, ModelServer, Offered, Overview, Project, Reply, Request, Running, Seat, SkillFile, SkillInfo, SkillOffer,
-    Subscription, What,
+    Card, CardState, EndState, Job, JobState, MemoryChange, MemoryEntry, MemoryKind, ModelServer, Offered, Overview, Project, Reply,
+    Request, Running, Seat, SkillFile, SkillInfo, SkillOffer, Step, StepKind, StepState, Subscription, What,
 };
 
 const NOW: u64 = 1_798_130_030_000;
@@ -24,6 +24,7 @@ fn overview() -> Overview {
         },
         running: Vec::new(),
         blocked: blocked.iter().map(ToString::to_string).collect(),
+        jobs: Vec::new(),
         last: NOW - 90_000,
     };
     Overview {
@@ -84,7 +85,7 @@ fn the_board_shows_cards_the_chat_and_live_activity() {
     let mut app =
         open(150, 40, &[(1, "qwen", false, asked("fix it")), (1, "qwen", false, text("On it.")), (1, "qwen", false, tool("cargo test"))]);
     app.on(Msg::Event(0, event(1, "qwen", false, What::ToolOutput { call: "1".into(), text: "running 5 tests\n".into() })));
-    let running = Running { project: "shop".into(), agent: "qwen".into(), run: 1, everyone: false, changes: true };
+    let running = Running { project: "shop".into(), agent: "qwen".into(), run: 1, everyone: false, job: None, changes: true };
     app.overview.projects[0].running.push(running);
     let text = shown(&mut app);
     for want in [
@@ -515,4 +516,114 @@ fn skills_can_be_added_from_what_is_installed_or_an_address() {
     app.on(Msg::Answer(there, Err("no such place".into())));
     let text = shown(&mut app);
     assert!(text.contains("no such place") && text.contains("+ Add from what's installed"), "{text}");
+}
+
+fn job(state: JobState, note: &str) -> Job {
+    let step = |id: &str, kind, title: &str, state, runs: &[u64]| Step {
+        id: id.into(),
+        kind,
+        title: title.into(),
+        role: Role::Worker,
+        task: String::new(),
+        needs: Vec::new(),
+        state,
+        card: (!runs.is_empty()).then(|| "qwen".into()),
+        failed: Vec::new(),
+        runs: runs.to_vec(),
+        report: String::new(),
+        say: String::new(),
+    };
+    Job {
+        id: 3,
+        title: "Discounts".into(),
+        asked: "Add discounts".into(),
+        state,
+        note: note.into(),
+        created: NOW - 60_000,
+        ended: 0,
+        steps: vec![
+            step("plan", StepKind::Plan, "Make a plan", StepState::Done, &[1]),
+            step("1", StepKind::Work, "Change total()", StepState::Running, &[2]),
+            step("finish", StepKind::Finish, "Report", StepState::Todo, &[]),
+        ],
+        answers: Vec::new(),
+        restarts: 0,
+    }
+}
+
+#[test]
+fn a_job_shows_its_steps_and_what_happens_in_them() {
+    let mut app = open(120, 30, &[]);
+    keys(&mut app, "j");
+    assert!(shown(&mut app).contains("None yet."));
+    let start = Request::StartJob { project: "shop".into(), text: "Add discounts".into() };
+    assert_eq!(keys(&mut app, "nAdd discounts\n"), [Do::Ask(start, Purpose::Job)]);
+    let mut all = overview();
+    all.projects[0].jobs = vec![job(JobState::Working, "")];
+    app.on(Msg::Overview(all.clone()));
+    for (run, what) in [(1, text("Here is the plan.")), (1, ended(EndState::Done, "")), (2, text("Changing it.")), (2, tool("cargo test"))]
+    {
+        app.on(Msg::Event(0, bobs_proto::Event { job: Some(3), ..event(run, "qwen", false, what) }));
+    }
+    assert!(shown(&mut app).contains("3 Discounts [WORKING: 1 of 3 steps done]"));
+    app.on(Msg::Answer(Purpose::Job, Ok(Reply::Job { job: all.projects[0].jobs[0].clone() })));
+    let text = shown(&mut app);
+    for want in
+        ["✓ Make a plan  qwen", "▶ ● Change total()  qwen is working", "· Report  to do", "Changing it.", "Qwen: run_shell: cargo test"]
+    {
+        assert!(text.contains(want), "{want}:\n{text}");
+    }
+    app.on(Msg::Key(Key::Up));
+    let text = shown(&mut app);
+    assert!(text.contains("Here is the plan.") && !text.contains("Changing it."), "{text}");
+
+    all.projects[0].jobs = vec![job(JobState::NeedsYou, "Which currency?")];
+    app.on(Msg::Overview(all));
+    let text = shown(&mut app);
+    assert!(text.contains("job 3 in shop needs you (j)") && text.contains("Which currency?"), "{text}");
+    let answer = Request::ResumeJob { project: "shop".into(), job: 3, answer: "euros".into() };
+    assert_eq!(keys(&mut app, "\neuros\n"), [Do::Ask(answer, Purpose::Job)]);
+    assert!(matches!(&keys(&mut app, "x")[..], [Do::Ask(Request::StopJob { job: 3, .. }, _)]));
+    app.on(Msg::Key(Key::Esc));
+    app.on(Msg::Key(Key::Esc));
+    // A job's messages aren't in the card's own chat.
+    app.on(Msg::Key(Key::Down));
+    app.on(Msg::Key(Key::Down));
+    let text = shown(&mut app);
+    assert!(text.contains("CHAT // QWEN") && !text.contains("Changing it."), "{text}");
+}
+
+#[test]
+fn the_memory_can_be_read_and_changed() {
+    let mut app = open(120, 24, &[]);
+    let ask = |change| [Do::Ask(Request::Memory { project: "shop".into(), change }, Purpose::Memory)];
+    assert_eq!(keys(&mut app, "m"), ask(None));
+    let note = |name: &str, text: &str, retired: Option<&str>| MemoryEntry {
+        name: name.into(),
+        kind: MemoryKind::Lesson,
+        text: text.into(),
+        by: "qwen".into(),
+        from: "job 3".into(),
+        date: "2026-12-24".into(),
+        pinned: name == "db",
+        retired: retired.map(Into::into),
+    };
+    let entries = vec![note("db", "Run make db first.", None), note("old", "It was slow.", Some("not any more"))];
+    app.on(Msg::Answer(Purpose::Memory, Ok(Reply::Memory { entries })));
+    let text = shown(&mut app);
+    assert!(
+        text.contains("▶ LESSON  qwen, job 3  2026-12-24  [PINNED]") && text.contains("Run make db first.") && !text.contains("slow"),
+        "{text}"
+    );
+    assert_eq!(keys(&mut app, "p"), ask(Some(MemoryChange::Pin { name: "db".into(), on: false })));
+    assert_eq!(
+        keys(&mut app, "\n Really.\n"),
+        ask(Some(MemoryChange::Edit { name: "db".into(), text: "Run make db first. Really.".into() }))
+    );
+    let add = MemoryChange::Add { kind: MemoryKind::Convention, text: "Use tabs".into() };
+    assert_eq!(keys(&mut app, "nUse tabs\n"), ask(Some(add)));
+    keys(&mut app, "u");
+    assert!(shown(&mut app).contains("[RETIRED: not any more]"));
+    app.on(Msg::Key(Key::Down));
+    assert_eq!(keys(&mut app, "r"), ask(Some(MemoryChange::Restore { name: "old".into() })));
 }

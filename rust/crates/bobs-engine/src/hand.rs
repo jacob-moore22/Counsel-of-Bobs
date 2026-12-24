@@ -4,6 +4,7 @@
 //! Plain text works the same for every kind of agent, whatever tools it has.
 
 use crate::board::{Member, Message, start};
+use crate::plan::shorten;
 use crate::work::Job;
 use bobs_proto::{EndState, Role, What, valid_name};
 use std::collections::BTreeSet;
@@ -93,7 +94,7 @@ impl Job {
         reports.sort_by_key(|(i, _)| *i);
         let mut out = String::from("(This is from bobs, not your owner. Here's what your team reports. Go on from here.)");
         for (_, Report { who, text }) in reports {
-            let text = shorten(&text);
+            let text = shorten(&text, REPORT);
             out += &format!("\n\n## {who}\n\n{text}");
             self.event(What::Asked { text, repeat: false, by: Some(who) });
         }
@@ -138,6 +139,7 @@ impl Job {
                         fresh: false,
                         // Only the lead's own right to change things can be passed on.
                         helps: Some((self.card.name.clone(), role, role == Role::Worker && self.turn.changes)),
+                        part: None,
                     };
                     let started = start(&self.home, &self.place, &mut open, &member, &[], false, message).map(|s| {
                         let stop = open.active(s.run).map(|a| a.stop.clone());
@@ -196,14 +198,6 @@ impl Job {
     }
 }
 
-fn shorten(text: &str) -> String {
-    if text.len() <= REPORT {
-        return text.into();
-    }
-    let (start, end) = (text.floor_char_boundary(REPORT / 2), text.ceil_char_boundary(text.len() - REPORT / 2));
-    format!("{}\n\n[... the middle of this report was left out ...]\n\n{}", &text[..start], &text[end..])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,7 +208,7 @@ mod tests {
         let hand = |to: &str, task: &str| Hand { to: to.into(), task: task.into() };
         assert_eq!(read(text), [hand("worker", "Fix a.py.\nKeep the tests."), hand("qwen", "look at b\nHAND nobody at all: x")]);
         assert_eq!(read("All done."), []);
-        let long = shorten(&"é".repeat(20_000));
+        let long = shorten(&"é".repeat(20_000), REPORT);
         assert!(long.len() < REPORT + 100 && long.contains("left out"));
     }
 }

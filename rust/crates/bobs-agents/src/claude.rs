@@ -55,7 +55,7 @@ impl Claude<'_> {
         }
         command.env("BASH_DEFAULT_TIMEOUT_MS", "600000");
         let mut reader = Reader::default();
-        let done = run(command, self.project, &turn.ask, self.time, stop, &mut |line| reader.line(line, host));
+        let done = run(command, self.project, &turn.mark, &turn.ask, self.time, stop, &mut |line| reader.line(line, host));
         let done = done.map_err(|e| format!("Claude Code couldn't start: {e}"))?;
         match (done.finish, reader.result) {
             (Finish::Stopped, _) => Ok(End::new(EndState::Stopped, "stopped")),

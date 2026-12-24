@@ -70,6 +70,8 @@ The first card you add is the lead. `q` closes the board and the work goes on; `
 - **The Everyone chat.** All cards answer at the same time. The lead does what you ask for, or hands it out.
 - **Roles and priority**, for each project (`e`). There's one lead. The others can be worker, researcher and reviewer in any mix.
 - **Handing out work.** The lead gives work to a role, and the free card with the lowest priority number gets it. If that card fails, the next one takes over. Nobody reviews their own work if someone else can.
+- **Jobs** (`j`), for work with several parts. The lead makes a plan, the cards do its steps, a card that didn't do the work reviews it, and mistakes go back to be fixed. If something isn't clear, it asks you. A job survives a crash and goes on where it was.
+- **A memory for each project** (`m`). What one agent learns or you explain, the others know next time. It's kept as plain files in the project, and you can read and change all of it.
 - **Skills that all agents share**, in every project (`s`). Agents pick the ones that fit, and can make new ones, which you read and approve. You choose which are on when you start a project.
 - **Live activity** (`p`). What each agent is doing, its commands and their output as they run, and tokens per second.
 - **Safe side by side.** Only one agent changes a project at a time. Others can look and answer meanwhile.
@@ -90,12 +92,11 @@ What each kind of agent can reach:
 - Agents run commands and change files without asking first.
 - Claude Code and Codex use your own accounts, and send what they work on to those companies. Your own models don't.
 - A skill steers every agent that reads it, and Claude Code runs a skill's scripts with your permissions. So read one before you approve it. Skills are stored in `skills/` in this repo: **once you push it, anyone who can see the repo can read them**.
+- What agents remember goes to every agent in that project, Claude Code too. A model of your own could pick up something bad from the internet and write it there, so look at the memory (`m`) now and then.
 - Git hooks and settings are protected from your own models in repos that exist when a run starts. You get a note if a run makes a new repo.
 
 ## Not there yet
 
-- Plans with several steps that the board keeps track of. The lead can hand out work, but it decides how by itself.
-- Project memory shared by all agents.
 - Importing cards and chats from the Python version.
 - Sharing models with other people.
 - Model servers that need a key or `https://`.

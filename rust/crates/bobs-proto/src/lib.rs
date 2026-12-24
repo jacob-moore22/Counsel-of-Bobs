@@ -4,11 +4,17 @@
 //! status are all views of that stream. Clients talk to the daemon with one [`Request`] per connection, as a line of
 //! JSON, and read [`Reply`] lines back.
 
+mod jobs;
+mod memory;
 mod roles;
+mod secret;
 mod stop;
 mod text;
 
+pub use jobs::{Job, JobId, JobState, Step, StepKind, StepState};
+pub use memory::{MemoryChange, MemoryEntry, MemoryKind};
 pub use roles::{Role, Seat};
+pub use secret::has_secret;
 pub use serde;
 pub use serde_json as json;
 pub use stop::{Hook, Stop};
@@ -19,7 +25,7 @@ use std::collections::BTreeMap;
 
 /// Goes up when a client and a daemon can no longer understand each other. `Status` with its `protocol`, `build` and
 /// `running`, and `Shutdown`, have to stay as they are, because that's how a new version replaces an old one.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 
 /// The chat with all cards of a project at once. No card can have this name.
 pub const EVERYONE: &str = "everyone";
@@ -45,6 +51,9 @@ pub struct Event {
     /// It belongs to the Everyone chat instead of the agent's own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub everyone: bool,
+    /// It belongs to a job, and to no chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobId>,
     #[serde(flatten)]
     pub what: What,
 }
@@ -326,6 +335,33 @@ pub enum Request {
         #[serde(default)]
         card: Option<String>,
     },
+    /// Have the lead plan this, and the cards do it.
+    StartJob {
+        project: String,
+        text: String,
+    },
+    /// All of a job.
+    Job {
+        project: String,
+        job: JobId,
+    },
+    /// Go on with a job that stopped, failed or asked something.
+    ResumeJob {
+        project: String,
+        job: JobId,
+        #[serde(default)]
+        answer: String,
+    },
+    StopJob {
+        project: String,
+        job: JobId,
+    },
+    /// What the project's agents know, after this change if there is one.
+    Memory {
+        project: String,
+        #[serde(default)]
+        change: Option<MemoryChange>,
+    },
     /// Start a chat over. The old messages stay in the project's event file.
     Clear {
         project: String,
@@ -371,6 +407,12 @@ pub enum Reply {
     },
     Started {
         runs: Vec<Started>,
+    },
+    Job {
+        job: Job,
+    },
+    Memory {
+        entries: Vec<MemoryEntry>,
     },
     Event {
         event: Event,
@@ -455,6 +497,9 @@ pub struct ProjectState {
     pub running: Vec<Running>,
     /// Chats where a card waits for the owner's answer.
     pub blocked: Vec<String>,
+    /// The latest ones, newest first, without the long texts.
+    #[serde(default)]
+    pub jobs: Vec<Job>,
     /// When something last happened, in milliseconds since 1970. 0 is never.
     pub last: u64,
 }
@@ -472,6 +517,8 @@ pub struct Running {
     pub agent: String,
     pub run: RunId,
     pub everyone: bool,
+    #[serde(default)]
+    pub job: Option<JobId>,
     /// It may change the project. Only one at a time can.
     pub changes: bool,
 }
@@ -514,7 +561,7 @@ mod tests {
             What::Ended { state: EndState::Blocked, text: "which color?".into() },
         ];
         for what in all {
-            let event = Event { seq: 1, time: 2, run: 3, agent: "qwen".into(), everyone: true, what };
+            let event = Event { seq: 1, time: 2, run: 3, agent: "qwen".into(), everyone: true, job: None, what };
             let line = json::to_string(&event).unwrap();
             assert!(!line.contains('\n'));
             assert_eq!(json::from_str::<Event>(&line).unwrap(), event);

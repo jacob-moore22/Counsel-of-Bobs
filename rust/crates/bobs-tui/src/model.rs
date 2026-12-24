@@ -3,7 +3,7 @@
 use crate::screen::Style;
 use crate::term::Local;
 use crate::text::{Line, layout};
-use bobs_proto::{EVERYONE, EndState, Event, RunId, What, printable};
+use bobs_proto::{EVERYONE, EndState, Event, JobId, RunId, What, printable};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -40,7 +40,7 @@ pub struct Message {
     pub who: String,
     pub time: u64,
     pub text: String,
-    run: RunId,
+    pub run: RunId,
     /// More can still come.
     open: bool,
     laid_out: RefCell<Option<LaidOut>>,
@@ -62,6 +62,7 @@ pub struct Agent {
 pub struct Live {
     pub run: RunId,
     pub everyone: bool,
+    pub job: Option<JobId>,
     pub since: u64,
     pub action: Action,
     /// When the action began.
@@ -173,14 +174,26 @@ impl Model {
         self.agents.iter().max_by_key(|(_, a)| a.time).map(|(name, _)| name.as_str())
     }
 
-    /// What's going on in a chat, with who does it.
+    /// What's going on in a chat, with who does it. A job's chat is called `#` and its number.
     pub fn live<'a>(&'a self, chat: &'a str) -> impl Iterator<Item = (&'a str, &'a Live)> {
         let all = self.agents.iter().flat_map(|(name, a)| a.runs.iter().map(move |r| (name.as_str(), r)));
-        all.filter(move |(name, r)| if chat == EVERYONE { r.everyone } else { *name == chat && !r.everyone })
+        let job = chat.strip_prefix('#').and_then(|n| n.parse::<JobId>().ok());
+        all.filter(move |(name, r)| match (job, r.job) {
+            (Some(job), here) => here == Some(job),
+            (None, Some(_)) => false,
+            (None, None) => {
+                if chat == EVERYONE {
+                    r.everyone
+                } else {
+                    *name == chat && !r.everyone
+                }
+            }
+        })
     }
 
     pub fn add(&mut self, event: &Event) {
-        let chat = self.chats.entry(if event.everyone { EVERYONE.into() } else { event.agent.clone() }).or_default();
+        let name = event.job.map_or(if event.everyone { EVERYONE.into() } else { event.agent.clone() }, |job| format!("#{job}"));
+        let chat = self.chats.entry(name).or_default();
         if event.what == What::Cleared {
             return chat.messages.clear();
         }
@@ -196,6 +209,7 @@ impl Model {
             agent.runs.push(Live {
                 run: event.run,
                 everyone: event.everyone,
+                job: event.job,
                 since: event.time,
                 action: Action::Waiting,
                 action_since: event.time,
@@ -269,7 +283,7 @@ impl Model {
             }
             What::Ended { state, text } => {
                 agent.runs.remove(at);
-                if !event.everyone {
+                if !event.everyone && event.job.is_none() {
                     agent.last = Some(*state);
                 }
                 agent.line(
@@ -322,7 +336,7 @@ pub mod tests {
     use super::*;
 
     pub fn event(run: RunId, agent: &str, everyone: bool, what: What) -> Event {
-        Event { seq: 1, time: 1_798_130_022_000, run, agent: agent.into(), everyone, what }
+        Event { seq: 1, time: 1_798_130_022_000, run, agent: agent.into(), everyone, job: None, what }
     }
 
     pub fn text(t: &str) -> What {

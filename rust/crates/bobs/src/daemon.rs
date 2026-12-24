@@ -127,6 +127,11 @@ fn serve(board: &Board, stream: &UnixStream) -> io::Result<bool> {
             Request::SkillFolder { folder: Some(folder) } => changed(ok(skills.set_folder(Path::new(&folder)))),
             Request::Discover => Ok(Reply::Found { found: bobs_engine::discover(&bobs_engine::PORTS) }),
             Request::Models { url } => Board::models(&url).map(|models| Reply::Models { models }),
+            Request::StartJob { project, text } => board.start_job(&project, &text).map(|job| Reply::Job { job }),
+            Request::Job { project, job } => board.get_job(&project, job).map(|job| Reply::Job { job }),
+            Request::ResumeJob { project, job, answer } => board.resume_job(&project, job, &answer).map(|job| Reply::Job { job }),
+            Request::StopJob { project, job } => ok(board.stop_job(&project, job)),
+            Request::Memory { project, change } => board.memory(&project, change).map(|entries| Reply::Memory { entries }),
             Request::Stop { project, card } => ok(board.stop(&project, card.as_deref())),
             Request::Clear { project, card } => ok(board.clear(&project, &card)),
             Request::Send { project, card, text, fresh, follow } => match board.send(&project, &card, &text, fresh, follow) {

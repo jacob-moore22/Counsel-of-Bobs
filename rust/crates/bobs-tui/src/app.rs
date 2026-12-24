@@ -1,13 +1,14 @@
 //! What the board is showing, and what each key does.
 
 use crate::browse::Browser;
+use crate::jobs::{Jobs, Notes};
 use crate::keys::Key;
 use crate::model::Model;
 use crate::skills::Skills;
 use crate::system::Stats;
 use bobs_proto::{
-    Card, CardKind, CardState, EVERYONE, Event, Found, ModelServer, Offered, Overview, Project, ProjectState, Reply, Request, Role, Seat,
-    Subscription, What, printable,
+    Card, CardKind, CardState, EVERYONE, Event, Found, JobId, ModelServer, Offered, Overview, Project, ProjectState, Reply, Request, Role,
+    Seat, Subscription, What, printable,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,7 +52,11 @@ pub enum Purpose {
     /// Say this if it worked.
     Tell(String),
     /// Add a card for this server, once we know its models.
-    Server { url: String, model: Option<String>, context: Option<u64> },
+    Server {
+        url: String,
+        model: Option<String>,
+        context: Option<u64>,
+    },
     /// List what this computer has.
     Found,
     /// Show this project once it's added.
@@ -60,6 +65,9 @@ pub enum Purpose {
     SkillOffers(Option<String>),
     /// Show a skill.
     Skill,
+    /// Show a job.
+    Job,
+    Memory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +80,12 @@ pub enum Typing {
     Context,
     /// A folder or git address with skills.
     Skills,
+    /// What a new job is.
+    Job,
+    /// The answer to a job's question.
+    Answer(JobId),
+    /// A note for the memory.
+    Note,
 }
 
 /// A line that's being typed at the bottom.
@@ -127,6 +141,13 @@ pub struct Scroll {
     pub page: usize,
 }
 
+impl Scroll {
+    pub fn by(&mut self, lines: isize) {
+        let top = self.top.unwrap_or(self.max).saturating_add_signed(lines);
+        self.top = Some(top).filter(|t| *t < self.max);
+    }
+}
+
 pub struct App {
     pub width: usize,
     pub height: usize,
@@ -156,6 +177,8 @@ pub struct App {
     pub roles: Option<Roles>,
     pub browser: Option<Browser>,
     pub skills: Option<Skills>,
+    pub jobs: Option<Jobs>,
+    pub notes: Option<Notes>,
     /// The open project is new, so its skills are chosen after its agents.
     starting: bool,
     flash: Option<(String, bool, u64)>,
@@ -186,6 +209,8 @@ impl App {
             roles: None,
             browser: None,
             skills: None,
+            jobs: None,
+            notes: None,
             starting: false,
             flash: None,
             opened: 0,
@@ -248,6 +273,7 @@ impl App {
         self.starting = false;
         self.select_something();
         (self.picker, self.roles, self.browser) = (None, None, None);
+        (self.jobs, self.notes) = (None, None);
         let mut todo = vec![Do::Open(project)];
         if self.overview.cards.is_empty() {
             todo.extend(self.pick());
@@ -308,6 +334,7 @@ impl App {
                 if self.project.is_some() && self.state().is_none() {
                     self.project = None; // it was removed
                     (self.picker, self.roles, self.starting) = (None, None, false);
+                    (self.jobs, self.notes) = (None, None);
                 }
                 if self.roles.as_ref().is_some_and(|r| self.card(&r.card).is_none()) {
                     self.roles = None;
@@ -331,6 +358,9 @@ impl App {
 
     fn event(&mut self, event: &Event) {
         self.model.add(event);
+        if event.job.is_some() {
+            return; // what matters of it is in the overview
+        }
         let chat = if event.everyone { EVERYONE } else { &event.agent };
         let passed = matches!(&event.what, What::Ended { text, .. } if text.trim() == "PASS");
         if matches!(event.what, What::Ended { .. }) && !passed && event.time > self.opened && chat != self.selected {
@@ -367,6 +397,8 @@ impl App {
                 }
                 return todo;
             }
+            Purpose::Job => self.job_answer(&reply),
+            Purpose::Memory => self.memory_answer(reply),
             Purpose::SkillOffers(_) | Purpose::Skill => return self.skill_answer(purpose, reply),
             Purpose::Found => {
                 if let (Reply::Found { found }, Some(picker)) = (reply, &mut self.picker) {
@@ -435,6 +467,12 @@ impl App {
         self.flash = None;
         if self.skills.is_some() {
             return self.skills_key(key);
+        }
+        if self.jobs.is_some() {
+            return self.jobs_key(&key);
+        }
+        if self.notes.is_some() {
+            return self.notes_key(&key);
         }
         if self.browser.is_some() {
             return self.browsing(key);
@@ -693,6 +731,8 @@ impl App {
             }
             Key::Char('a') => return self.pick(),
             Key::Char('s') => return self.show_skills(),
+            Key::Char('j') => self.jobs = Some(Jobs::default()),
+            Key::Char('m') => return self.show_memory(),
             Key::Paste(_) => self.say("Press Enter to write a message, then paste.", false),
             Key::Char('p') => self.activity = !self.activity,
             Key::Char('v') => self.reading = !self.reading,
@@ -708,8 +748,8 @@ impl App {
                 }
             }
             _ if names.is_empty() => {}
-            Key::Up | Key::Char('k') => self.select(names[at.saturating_sub(1)].clone()),
-            Key::Down | Key::Char('j') => self.select(names[(at + 1).min(names.len() - 1)].clone()),
+            Key::Up => self.select(names[at.saturating_sub(1)].clone()),
+            Key::Down => self.select(names[(at + 1).min(names.len() - 1)].clone()),
             Key::Char(c @ '1'..='9') => {
                 if let Some(name) = names.get(c as usize - '1' as usize) {
                     self.select(name.clone());
@@ -755,9 +795,7 @@ impl App {
     }
 
     fn scroll_by(&mut self, lines: isize) {
-        let max = self.scroll.max;
-        let top = self.scroll.top.unwrap_or(max).saturating_add_signed(lines);
-        self.scroll.top = Some(top).filter(|t| *t < max);
+        self.scroll.by(lines);
     }
 
     fn type_a(&mut self, what: Typing) {
@@ -828,6 +866,9 @@ impl App {
                 vec![Do::Ask(Request::Send { project, card, text: text.into(), fresh: false, follow: false }, Purpose::Tell(String::new()))]
             }
             Typing::NewProject | Typing::ExistingProject => self.add_project(full_path(text), what == Typing::NewProject),
+            Typing::Job => self.start_job(text),
+            Typing::Answer(job) => self.resume_job(job, text),
+            Typing::Note => self.typed_note(text),
             Typing::Skills => {
                 let address = text.contains("://") || text.starts_with("git@");
                 self.offer_skills(Some(if address { text.into() } else { full_path(text) }))

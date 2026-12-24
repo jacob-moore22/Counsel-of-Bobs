@@ -513,3 +513,173 @@ fn a_skill_made_in_one_project_reaches_the_others_once_approved() {
     f.ok(&["skill", "remove", "tables"]);
     assert!(!f.ok(&["skills"]).contains("tables") && !f.top.join("home/skills/tables").exists());
 }
+
+/// Which part of a job an agent was asked to do.
+fn part(about: &str) -> &'static str {
+    let all = [
+        ("You plan a job now", "plan"),
+        ("You do one step", "work"),
+        ("You check what others did", "review"),
+        ("just finished a job", "finish"),
+    ];
+    all.iter().find(|(text, _)| about.contains(text)).map_or("chat", |(_, part)| part)
+}
+
+const PLAN: &str =
+    r#"{"title": "Two files", "steps": [{"id": "a", "task": "write one"}, {"id": "b", "task": "write two", "needs": ["a"]}]}"#;
+
+#[test]
+fn a_job_is_planned_done_reviewed_fixed_and_learned_from() {
+    let f = Fixture::with(|about, last, to| {
+        let me = about.split_once("You are ").unwrap().1.split_once(',').unwrap().0;
+        match (part(about), last) {
+            ("plan", last) if last.contains("can't be used as a plan") => say(to, PLAN),
+            ("plan", last) if last.contains("make two") => say(to, "Sure, I'll do that."),
+            ("plan", _) => say(to, if about.contains("needs an empty line") { "BLOCKED: it knows" } else { "BLOCKED: it forgot" }),
+            ("work", last) if last.contains(":\n\nwrite one") => shell(to, "echo one > src/one"),
+            ("work", last) if last.contains(":\n\nwrite two") => shell(to, "cat src/one; echo two > src/two"),
+            ("work", last) if last.contains("sent the work back") => shell(to, "echo >> src/two"),
+            // It can look, but not change anything.
+            ("review", last) if last.contains("Check this") => shell(to, "echo x > src/bad; echo lines: $(wc -l < src/two)"),
+            ("review", last) if last.contains("lines: 1") => say(to, "It needs an empty line.\nVERDICT: FIX"),
+            ("review", _) => say(to, "VERDICT: PASS"),
+            ("finish", last) => {
+                let all = ["Fix what the review found, by qwen", "It needs an empty line.", "VERDICT: PASS"];
+                let text = if all.iter().all(|t| last.contains(t)) { "Made both." } else { last };
+                say(to, &format!("{text}\nREMEMBER lesson: src/two needs an empty line at the end."));
+            }
+            (_, _) => say(to, &format!("{me} did it")),
+        }
+    });
+    add_bob(&f);
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "zoe"]);
+    f.ok(&["role", "bob", "reviewer"]);
+    f.ok(&["role", "zoe", "lead"]);
+    let shown = f.ok(&["job", "new", "make", "two"]);
+    for want in [
+        "plan     Make a plan: zoe, done",
+        "1        write one: qwen, done",
+        "review1  Review the work: bob, done",
+        "fix1",
+        "review2",
+        "\nMade both.\n",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    assert_eq!(fs::read_to_string(f.top.join("shop/src/two")).unwrap(), "two\n\n");
+    assert!(!f.top.join("shop/src/bad").exists());
+    assert!(f.ok(&["jobs"]).contains("1  Two files  [done]") && f.ok(&["job", "show", "1"]).contains("=== fix1"));
+    let memory = f.ok(&["memory"]);
+    assert!(memory.contains("[lesson, ") && memory.contains("from job 1 by zoe") && memory.contains("needs an empty line"), "{memory}");
+    assert!(f.top.join("shop/.bobs/memory/src-two-needs-empty-line-at-end.md").exists());
+
+    // The next job, with another lead, starts with what the first one learned.
+    f.ok(&["role", "bob", "lead"]);
+    let shown = f.fails(&["job", "new", "change two"]);
+    assert!(shown.contains("bob, waits for your answer") && shown.contains("it knows"), "{shown}");
+    f.ok(&["memory", "retire", "src-two-needs-empty-line-at-end"]);
+    assert!(f.fails(&["job", "answer", "2", "go on"]).contains("it forgot"));
+    assert!(f.ok(&["memory", "--all"]).contains("retired: by you"));
+}
+
+#[test]
+fn a_job_goes_on_after_the_daemon_was_killed_but_waits_after_a_shutdown() {
+    let f = Fixture::with(|about, last, to| match (part(about), last) {
+        ("plan", _) => say(to, PLAN),
+        ("work", last) if last.contains(":\n\nwrite one") => shell(to, "echo one >> src/one"),
+        // The first time takes too long.
+        ("work", last) if last.contains(":\n\nwrite two") => {
+            shell(to, "if [ -e src/begun ]; then echo two > src/two; else touch src/begun; sleep 30; fi")
+        }
+        _ => say(to, "ok"),
+    });
+    let wait = |path: &str| {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !f.top.join("shop/src").join(path).exists() {
+            assert!(Instant::now() < end, "{path} never came: {}", f.ok(&["job", "show", "1"]));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    f.ok(&["job", "new", "--detach", "make two"]);
+    wait("begun");
+    assert!(Command::new("kill").args(["-9", &daemon_of(&f).to_string()]).status().unwrap().success());
+    // Anything that starts the daemon makes it go on, and what was done isn't done again.
+    let shown = f.ok(&["job", "watch", "1"]);
+    assert!(shown.contains("finish"), "{shown}");
+    assert_eq!(fs::read_to_string(f.top.join("shop/src/one")).unwrap(), "one\n");
+    assert!(f.top.join("shop/src/two").exists());
+
+    fs::remove_file(f.top.join("shop/src/begun")).unwrap();
+    f.ok(&["job", "new", "--detach", "again"]);
+    wait("begun");
+    f.ok(&["shutdown"]);
+    assert!(f.ok(&["jobs"]).contains("[stopped: bobs was shut down]"));
+    assert!(f.ok(&["status"]).contains("nothing is working"));
+    assert!(f.ok(&["job", "resume", "2"]).contains("finish"));
+    f.ok(&["job", "new", "--detach", "third"]);
+    f.ok(&["stop"]);
+    assert!(f.ok(&["jobs"]).contains("[stopped]"));
+    f.wait_until_idle();
+    f.ok(&["project", "remove", "shop"]);
+}
+
+#[test]
+fn agents_remember_what_the_owner_tells_them() {
+    let f = Fixture::with(|about, last, to| match last {
+        last if last.starts_with("prices") => say(to, "Will do.\nREMEMBER convention: Prices are in cents."),
+        last if last.starts_with("no longer") => say(to, "FORGET prices-are-in-cents: they are in euros now"),
+        _ => say(to, if about.contains("(convention, ") && about.contains("Prices are in cents.") { "in cents" } else { "no idea" }),
+    });
+    add_bob(&f);
+    assert!(f.ok(&["send", "qwen", "prices are in cents, remember that"]).contains("Remembered for this project (convention)"));
+    assert!(f.ok(&["send", "bob", "how do we keep prices?"]).contains("in cents"));
+    f.ok(&["memory", "pin", "prices-are-in-cents"]);
+    assert!(f.ok(&["send", "bob", "no longer"]).contains("is pinned, so it stays"));
+    f.ok(&["memory", "unpin", "prices-are-in-cents"]);
+    assert!(f.ok(&["send", "bob", "no longer"]).contains("Retired the note"));
+    assert!(f.ok(&["send", "bob", "how do we keep prices?"]).contains("no idea"));
+    assert!(f.fails(&["memory", "add", "--kind", "idea", "x"]).contains("isn't a kind"));
+}
+
+#[test]
+fn a_job_that_waits_for_its_agent_does_nothing_meanwhile() {
+    let f = Fixture::with(|_, _, to| shell(to, "sleep 1"));
+    f.ok(&["job", "new", "--detach", "make two"]);
+    let ticks = || {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", daemon_of(&f))).unwrap();
+        let after: Vec<u64> = stat.rsplit_once(')').unwrap().1.split_whitespace().skip(11).take(2).map(|n| n.parse().unwrap()).collect();
+        after[0] + after[1]
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let before = ticks();
+    std::thread::sleep(Duration::from_millis(500));
+    // A tick is 10 ms.
+    assert!(ticks() - before < 15, "the daemon was busy for {} ticks", ticks() - before);
+}
+
+#[test]
+fn nothing_is_left_of_an_agent_after_the_daemon_was_killed() {
+    let f = Fixture::with(|_, _, to| say(to, "ok"));
+    // A program that won't end when it's asked to, with a command that left its process group.
+    let program = f.top.join("claude");
+    let script = "#!/bin/sh\ntrap '' TERM\nsetsid sh -c 'for i in $(seq 500); do echo x >> src/ticks; sleep 0.02; done' &\nwait\n";
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    f.ok(&["card", "add", "claude", "opus", "--program", program.to_str().unwrap()]);
+    f.ok(&["send", "opus", "--detach", "go"]);
+    let ticks = || fs::metadata(f.top.join("shop/src/ticks")).map_or(0, |m| m.len());
+    let end = Instant::now() + Duration::from_secs(5);
+    while ticks() == 0 {
+        assert!(Instant::now() < end, "it never began");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(Command::new("kill").args(["-9", &daemon_of(&f).to_string()]).status().unwrap().success());
+    std::thread::sleep(Duration::from_millis(100));
+    let before = ticks();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(ticks() > before, "this should show that it does go on without a daemon");
+    f.ok(&["jobs"]);
+    let after = ticks();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(ticks(), after);
+}

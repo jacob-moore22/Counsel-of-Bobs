@@ -1,26 +1,8 @@
-//! Looks for what shouldn't be shared. It finds the usual kinds of keys, not every secret there could be.
+//! Looks for what shouldn't be shared. It can't find everything.
 
 use crate::skill::Skill;
-use bobs_proto::printable;
+use bobs_proto::{has_secret, printable};
 use std::net::Ipv4Addr;
-
-/// How a key starts, and how many characters at least come after that.
-const KEYS: &[(&str, usize)] = &[
-    ("sk-", 20),
-    ("sk_live_", 16),
-    ("ghp_", 30),
-    ("gho_", 30),
-    ("ghs_", 30),
-    ("github_pat_", 30),
-    ("glpat-", 16),
-    ("xoxb-", 16),
-    ("xoxp-", 16),
-    ("AKIA", 16),
-    ("AIza", 30),
-    ("hf_", 30),
-    ("tskey-", 16),
-    ("eyJhbGciOi", 30),
-];
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || "_-.@+".contains(c))).filter(|w| !w.is_empty())
@@ -28,19 +10,8 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 
 /// Where there seems to be a key or a password. Such a skill isn't kept.
 pub fn secret(skill: &Skill) -> Option<String> {
-    for file in &skill.files {
-        let text = String::from_utf8_lossy(&file.data);
-        let private = text.lines().any(|l| l.contains("-----BEGIN") && l.contains("PRIVATE KEY"));
-        let is_key = |w: &str| {
-            let after = KEYS.iter().find_map(|(start, least)| w.strip_prefix(start).filter(|rest| rest.len() >= *least));
-            // Words such as sk-learn-something-something have no digits.
-            after.is_some_and(|rest| rest.bytes().filter(u8::is_ascii_digit).count() >= 2)
-        };
-        if private || words(&text).any(is_key) {
-            return Some(format!("{} seems to have a key or password in it", file.path));
-        }
-    }
-    None
+    let bad = skill.files.iter().find(|f| has_secret(&String::from_utf8_lossy(&f.data)))?;
+    Some(format!("{} seems to have a key or password in it", bad.path))
 }
 
 /// Whether its licence seems to forbid passing on copies.
@@ -111,19 +82,6 @@ mod tests {
     fn with(text: &str) -> Skill {
         let file = File { path: "SKILL.md".into(), data: text.into(), runnable: false };
         Skill { name: "x".into(), description: "x".into(), licence: None, files: vec![file] }
-    }
-
-    #[test]
-    fn keys_are_found_and_ordinary_text_is_not() {
-        // Put together here, so that this file has nothing in it that looks like a key.
-        let digits = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6";
-        for start in ["sk-proj-", "ghp_", "github_pat_", "hf_"] {
-            assert!(secret(&with(&format!("export KEY=\"{start}{digits}\""))).is_some(), "{start}");
-        }
-        assert!(secret(&with(&format!("-----BEGIN {} KEY-----", "OPENSSH PRIVATE"))).is_some());
-        for fine in ["use sk-learn-contrib-packages-for-this", "sk-... goes here", "AKIA is how they start", "ghp_<your token>"] {
-            assert_eq!(secret(&with(fine)), None, "{fine}");
-        }
     }
 
     #[test]

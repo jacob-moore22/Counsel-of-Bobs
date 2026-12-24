@@ -12,7 +12,7 @@ mod utf8;
 pub use claude::Claude;
 pub use codex::Codex;
 pub use native::{NativeLoop, Settings};
-pub use program::find;
+pub use program::{end_leftovers, find};
 
 use bobs_models::Message;
 use bobs_proto::{EndState, What};
@@ -35,6 +35,8 @@ pub struct Turn {
     /// Who it is and what its place is.
     pub about: String,
     pub ask: String,
+    /// What no other run has, to find what's left of this one if the daemon is killed.
+    pub mark: String,
     /// It may change the project. Without this it can only look.
     pub changes: bool,
     /// The skills that everyone shares. No agent may change them.

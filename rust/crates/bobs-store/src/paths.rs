@@ -69,9 +69,23 @@ impl Paths {
         self.project(project).join(if everyone { "conversations/everyone" } else { "conversations" }).join(format!("{card}.json"))
     }
 
+    /// A project's jobs, and what the agents remember of their steps.
+    pub fn jobs(&self, project: &str) -> PathBuf {
+        self.project(project).join("jobs")
+    }
+
+    pub fn step(&self, project: &str, job: u64, step: &str, card: &str) -> PathBuf {
+        self.jobs(project).join(job.to_string()).join(format!("{step}-{card}.json"))
+    }
+
     /// Where agents put skills they make in a project, until we take them.
     pub fn new_skills(&self, project: &str) -> PathBuf {
         self.project(project).join("new-skills")
+    }
+
+    /// The same for its work on jobs.
+    pub fn job_home(&self, project: &str, card: &str) -> PathBuf {
+        self.project(project).join("homes/.jobs").join(card)
     }
 
     /// A card's private home folder inside the sandbox.

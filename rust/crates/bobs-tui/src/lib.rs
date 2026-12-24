@@ -6,6 +6,7 @@
 mod app;
 mod browse;
 mod clipboard;
+mod jobs;
 mod keys;
 mod model;
 mod screen;
