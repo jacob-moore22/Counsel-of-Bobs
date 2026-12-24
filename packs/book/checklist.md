@@ -1,4 +1,0 @@
-- Names, places, dates, voice and tense match bible.md and the chapters around it.
-- It covers what the outline asks for and stops there.
-- No contradictions with earlier chapters, no repeated scenes or phrases.
-- Spelling and punctuation.

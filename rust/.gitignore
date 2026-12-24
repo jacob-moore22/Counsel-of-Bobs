@@ -1,0 +1,3 @@
+target/
+# The library copies must be complete, whatever the .gitignore above this folder says.
+!vendor/**

@@ -1,5 +1,0 @@
-- The change does what was asked. Try it, or run its tests, if you can.
-- It didn't break what was there: read the callers of anything that changed.
-- Wrong inputs, empty inputs and errors are handled.
-- No secrets, debug output or leftover files.
-- No tests removed or weakened.

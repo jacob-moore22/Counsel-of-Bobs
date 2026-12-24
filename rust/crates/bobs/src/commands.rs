@@ -1,0 +1,399 @@
+//! The plain command line.
+
+use crate::client::{Client, Replies};
+use crate::show::Show;
+use crate::{about, daemon, doctor, import, jobs, service, skills};
+use bobs_proto::{
+    Card, CardKind, EndState, ModelServer, Overview, Project, ProjectState, Reply, Request, Role, Seat, Subscription, What, printable,
+};
+use bobs_store::Paths;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+const HELP: &str = "\
+bobs - AI agents that work on your projects
+
+  bobs [PROJECT]                     open the board (in a project's folder: that project)
+
+  bobs project add FOLDER [NAME]     add a project
+       [--skills A,B]                skills to use in it; none are on otherwise
+  bobs project remove NAME           forget it; its files and history stay
+  bobs projects                      list them
+  bobs card add claude [NAME]        add Claude Code, on your own plan
+  bobs card add codex [NAME]         add Codex, on your own plan
+       [--model M] [--program PATH]
+  bobs card add URL [NAME]           add a model server, such as http://127.0.0.1:8001/v1
+       [--model M] [--context N] [--max-tokens N] [--vision]
+  bobs card remove NAME
+  bobs cards                         list them
+  bobs roles [--project P]           what each card does in a project
+  bobs role CARD ROLE[,ROLE]         change that: lead, worker, researcher, reviewer
+       [--priority N] [--project P]  the lowest number gets the lead's work first
+
+  bobs job new WHAT...               the lead plans it, the cards do it, and another card checks it
+       [--project P] [--detach]
+  bobs jobs                          list them
+  bobs job show|watch|stop N
+  bobs job answer N TEXT...          answer its question; it goes on with that
+  bobs job resume N [TEXT...]        go on with one that stopped or failed
+  bobs memory [--all]                what the agents know about a project; --all with what was retired
+  bobs memory add TEXT...            [--kind fact|decision|convention|lesson]
+  bobs memory edit NAME TEXT...
+  bobs memory pin|unpin|retire|restore NAME
+
+  bobs skills                        the skills that all agents share, and those that wait for you
+  bobs skill show NAME               read one
+  bobs skill add PLACE [NAME...]     add from 'installed', a folder or a git address; without names: list them
+  bobs skill approve NAME            read one that waits, and share it with all projects
+  bobs skill reject NAME             throw one away that waits
+  bobs skill remove NAME             take one away from all agents
+  bobs skill on|off NAME...          use skills in a project or not; none are on at first
+       [--project P]
+  bobs skill folder [PATH]           where they are, or keep them somewhere else
+
+  bobs send CARD MESSAGE...          give a card something to do, and watch; 'everyone' asks all of them
+       [--project P] [--fresh] [--detach]
+  bobs watch [--run N] [--all]       watch a project
+       [--project P]
+  bobs stop [CARD] [--project P]     stop a card, or everything in the project
+  bobs status                        what's working now
+  bobs about [TEXT...]               what all agents are told about you; --clear removes it
+  bobs service [on|off]              start bobs when you log in, or not
+  bobs import [FOLDER]               bring cards, roles, lessons and history over from the Python version
+       [--project P]
+  bobs doctor                        check that everything works
+  bobs shutdown                      stop everything, and the daemon
+
+Without --project, it's the project whose folder you're in. Ctrl-C only stops watching; the work goes on.
+Put -- before a message that starts with --. To have a skill used, name it in the message, such as /research.";
+
+type Done = Result<ExitCode, String>;
+
+pub fn run(arguments: &[String]) -> Done {
+    let paths = Paths::from_env()?;
+    let (command, rest) = arguments.split_first().map_or(("", &[][..]), |(c, r)| (c.as_str(), r));
+    match (command, rest.first().map(String::as_str)) {
+        ("help" | "--help" | "-h", _) => println!("{HELP}"),
+        ("--version" | "version", _) => println!("bobs {}", env!("CARGO_PKG_VERSION")),
+        ("daemon", None) => daemon::run(&paths)?,
+        ("doctor", None) => return Ok(if doctor::run(&paths)? { ExitCode::SUCCESS } else { ExitCode::FAILURE }),
+        ("about", _) => about::run(&paths, rest)?,
+        ("service", None) => service::show(),
+        ("service", Some("on")) => service::on(&paths)?,
+        ("service", Some("off")) => service::off()?,
+        ("import", _) => import::run(paths, rest)?,
+        ("project", Some("add")) => add_project(paths, &rest[1..])?,
+        ("project", Some("remove")) => simple(paths, &rest[1..], |project| Request::RemoveProject { project })?,
+        ("card", Some("add")) => add_card(paths, &rest[1..])?,
+        ("card", Some("remove")) => simple(paths, &rest[1..], |card| Request::RemoveCard { card })?,
+        ("roles", _) => roles(paths, rest)?,
+        ("role", _) => role(paths, rest)?,
+        ("projects", None) => {
+            for p in overview(&Client::start(paths)?)?.projects {
+                println!("{}  {}", p.project.name, printable(&p.project.folder));
+            }
+        }
+        ("cards", None) => {
+            for c in overview(&Client::start(paths)?)?.cards {
+                let place = if let CardKind::ModelServer(s) = &c.card.kind {
+                    format!(" at {}, {} tokens of context", s.url, s.context)
+                } else {
+                    String::new()
+                };
+                println!("{}  {}{}", c.card.name, printable(&c.card.runs_on()), printable(&place));
+            }
+        }
+        ("jobs", _) => jobs::list(paths, rest)?,
+        ("job", _) => return jobs::run(paths, rest),
+        ("memory", _) => jobs::memory(paths, rest)?,
+        ("skills", None) => skills::list(paths)?,
+        ("skill", _) => skills::run(paths, rest)?,
+        ("status", None) => status(paths)?,
+        ("send", _) => return send(paths, rest),
+        ("watch", _) => return watch(paths, rest),
+        ("stop", _) => {
+            let given = Given::read(rest, &["project"], &[])?;
+            given.no_more(1)?;
+            let client = Client::start(paths)?;
+            let project = given.project(&client)?;
+            client.ask(&Request::Stop { project, card: given.rest.first().cloned() })?;
+            println!("stopping");
+        }
+        ("shutdown", None) => match Client::existing(paths)? {
+            Some(client) => {
+                client.ask(&Request::Shutdown)?;
+                println!("stopped");
+            }
+            None => println!("it isn't running"),
+        },
+        (project, None) => {
+            let own = paths.clone();
+            let client = Client::start(paths)?;
+            let known = overview(&client)?.projects;
+            let open = if project.is_empty() {
+                here(&known)
+            } else if known.iter().any(|p| p.project.name == project) {
+                Some(project.to_string())
+            } else {
+                return Err(format!("no such command or project: {project}. Try `bobs help`"));
+            };
+            // Something to start with, if you're in a folder that could be a project.
+            let folder = std::env::current_dir().ok().and_then(|d| bobs_engine::can_be_project(&own, &d).ok());
+            let folder = folder.and_then(|f| f.into_os_string().into_string().ok());
+            bobs_tui::run(Arc::new(client), open, folder)?;
+        }
+        _ => return Err(format!("no such command: {}. Try `bobs help`", arguments.join(" "))),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+impl bobs_tui::Daemon for Client {
+    fn ask(&self, request: &Request) -> Result<Reply, String> {
+        Client::ask(self, request)
+    }
+
+    fn stream(&self, request: &Request) -> Result<Box<dyn Iterator<Item = Result<Reply, String>>>, String> {
+        Ok(Box::new(Client::stream(self, request)?))
+    }
+}
+
+/// What came after a command: `--name value`, `--flag` and the rest.
+pub struct Given {
+    values: Vec<(String, String)>,
+    flags: Vec<String>,
+    pub rest: Vec<String>,
+}
+
+impl Given {
+    pub fn read(arguments: &[String], values: &[&str], flags: &[&str]) -> Result<Self, String> {
+        let mut given = Given { values: Vec::new(), flags: Vec::new(), rest: Vec::new() };
+        let mut all = arguments.iter();
+        while let Some(argument) = all.next() {
+            match argument.strip_prefix("--") {
+                Some("") => given.rest.extend(all.by_ref().cloned()),
+                Some(name) if flags.contains(&name) => given.flags.push(name.into()),
+                Some(name) if values.contains(&name) => {
+                    given.values.push((name.into(), all.next().ok_or(format!("--{name} needs a value"))?.clone()));
+                }
+                Some(_) => return Err(format!("{argument} isn't an option here")),
+                None => given.rest.push(argument.clone()),
+            }
+        }
+        Ok(given)
+    }
+
+    pub fn flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|f| f == name)
+    }
+
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.values.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    fn number(&self, name: &str) -> Result<Option<u64>, String> {
+        self.value(name).map(|v| v.parse().map_err(|_| format!("--{name} must be a number"))).transpose()
+    }
+
+    pub fn no_more(&self, most: usize) -> Result<(), String> {
+        self.rest.get(most).map_or(Ok(()), |extra| Err(format!("what's \"{extra}\" for? Try `bobs help`")))
+    }
+
+    /// The project that was named, or the one this folder is in.
+    pub fn project(&self, client: &Client) -> Result<String, String> {
+        if let Some(name) = self.value("project") {
+            return Ok(name.into());
+        }
+        here(&overview(client)?.projects).ok_or("this folder isn't in a project; use --project, or `bobs project add .`".into())
+    }
+}
+
+/// The project that the current folder is in.
+pub fn here(projects: &[ProjectState]) -> Option<String> {
+    let here = std::env::current_dir().and_then(|d| d.canonicalize()).ok()?;
+    projects.iter().find(|p| here.starts_with(&p.project.folder)).map(|p| p.project.name.clone())
+}
+
+pub fn overview(client: &Client) -> Result<Overview, String> {
+    match client.ask(&Request::Overview { follow: false })? {
+        Reply::Overview(overview) => Ok(overview),
+        _ => Err("the daemon gave a strange answer".into()),
+    }
+}
+
+fn roles(paths: Paths, arguments: &[String]) -> Result<(), String> {
+    let given = Given::read(arguments, &["project"], &[])?;
+    given.no_more(0)?;
+    let client = Client::start(paths)?;
+    let (name, all) = (given.project(&client)?, overview(&client)?);
+    let project = all.projects.iter().find(|p| p.project.name == name).ok_or(format!("there's no project called {name}"))?;
+    for c in &all.cards {
+        let seat = project.project.seat(&c.card);
+        let off = if project.project.off.contains(&c.card.name) { "  (off)" } else { "" };
+        println!("{}  {}  priority {}{off}", c.card.name, seat.names(), seat.priority);
+    }
+    Ok(())
+}
+
+fn role(paths: Paths, arguments: &[String]) -> Result<(), String> {
+    let given = Given::read(arguments, &["project", "priority"], &[])?;
+    given.no_more(2)?;
+    let [card, roles] = &given.rest[..] else { return Err("give a card and its roles, such as `bobs role qwen worker,reviewer`".into()) };
+    let parse = |r: &str| Role::parse(r.trim()).ok_or(format!("{r} isn't a role; there are lead, worker, researcher and reviewer"));
+    let roles = roles.split(',').map(parse).collect::<Result<Vec<_>, _>>()?;
+    let client = Client::start(paths)?;
+    let (name, all) = (given.project(&client)?, overview(&client)?);
+    let project = all.projects.iter().find(|p| p.project.name == name).ok_or(format!("there's no project called {name}"))?;
+    let old = all.cards.iter().find(|c| c.card.name == *card).ok_or(format!("there's no card called {card}"))?;
+    let priority = match given.number("priority")? {
+        Some(n) => u32::try_from(n).map_err(|_| "the priority must be from 1 to 99")?,
+        None => project.project.seat(&old.card).priority,
+    };
+    client.ask(&Request::SetSeat { project: name, card: card.clone(), seat: Seat { roles, priority } })?;
+    println!("ok");
+    Ok(())
+}
+
+/// A command with one name.
+fn simple(paths: Paths, arguments: &[String], request: impl Fn(String) -> Request) -> Result<(), String> {
+    let [name] = arguments else { return Err("give one name".into()) };
+    Client::start(paths)?.ask(&request(name.clone()))?;
+    println!("ok");
+    Ok(())
+}
+
+fn add_project(paths: Paths, arguments: &[String]) -> Result<(), String> {
+    let given = Given::read(arguments, &["skills"], &[])?;
+    given.no_more(2)?;
+    let folder = given.rest.first().ok_or("which folder?")?;
+    let folder = Path::new(folder).canonicalize().map_err(|e| format!("{folder}: {e}"))?;
+    let name = match given.rest.get(1) {
+        Some(name) => name.clone(),
+        None => folder.file_name().unwrap_or_default().to_string_lossy().to_lowercase().replace([' ', '.'], "-"),
+    };
+    let mut project = Project {
+        name,
+        folder: folder.to_str().ok_or("the folder's name isn't valid text")?.into(),
+        off: Vec::new(),
+        seats: Default::default(),
+        skills: Vec::new(),
+        skills_off: Vec::new(),
+    };
+    let client = Client::start(paths)?;
+    if let Some(wanted) = given.value("skills") {
+        let wanted: Vec<_> = wanted.split(',').map(str::trim).filter(|s| !matches!(*s, "" | "none")).collect();
+        let all: Vec<_> = overview(&client)?.skills.into_iter().filter(|s| s.waiting.is_none()).map(|s| s.name).collect();
+        if let Some(name) = wanted.iter().find(|w| !all.iter().any(|s| s == *w)) {
+            return Err(format!("there's no shared skill {name}"));
+        }
+        project.skills = all.into_iter().filter(|s| wanted.contains(&s.as_str())).collect();
+    }
+    client.ask(&Request::AddProject { project: project.clone(), create: false })?;
+    println!("added {}", project.name);
+    Ok(())
+}
+
+fn add_card(paths: Paths, arguments: &[String]) -> Result<(), String> {
+    let given = Given::read(arguments, &["model", "context", "max-tokens", "program"], &["vision"])?;
+    given.no_more(2)?;
+    let what = given.rest.first().ok_or("add what? claude, codex or a server's address")?;
+    let client = Client::start(paths)?;
+    let own = || Subscription { model: given.value("model").map(Into::into), program: given.value("program").map(Into::into) };
+    let (name, kind) = match what.as_str() {
+        "claude" => ("claude".into(), CardKind::ClaudeCode(own())),
+        "codex" => ("codex".into(), CardKind::Codex(own())),
+        url => {
+            let Reply::Models { models } = client.ask(&Request::Models { url: url.into() })? else {
+                return Err("the daemon gave a strange answer".into());
+            };
+            let mut server = ModelServer::choose(url, &models, given.value("model"), given.number("context")?)?;
+            server.vision = given.flag("vision");
+            server.max_tokens = given.number("max-tokens")?.unwrap_or(server.max_tokens);
+            (server.short_name(), CardKind::ModelServer(server))
+        }
+    };
+    let card = Card { name: given.rest.get(1).cloned().unwrap_or(name), lead: false, kind };
+    client.ask(&Request::AddCard { card: card.clone() })?;
+    println!("added {}: {}", card.name, printable(&card.runs_on()));
+    Ok(())
+}
+
+fn status(paths: Paths) -> Result<(), String> {
+    let Some(client) = Client::existing(paths)? else {
+        println!("the daemon isn't running");
+        return Ok(());
+    };
+    if let Reply::Status { running, .. } = client.ask(&Request::Status)? {
+        if running.is_empty() {
+            println!("nothing is working");
+        }
+        for r in running {
+            println!(
+                "{}  {} is working{} (run {})",
+                r.project,
+                r.agent,
+                r.job.map_or(if r.everyone { " for everyone" } else { "" }.to_string(), |j| format!(" on job {j}")),
+                r.run
+            );
+        }
+    }
+    Ok(())
+}
+
+fn send(paths: Paths, arguments: &[String]) -> Done {
+    let given = Given::read(arguments, &["project"], &["fresh", "detach"])?;
+    let (card, words) = given.rest.split_first().ok_or("send it to which card?")?;
+    let client = Client::start(paths)?;
+    let request = Request::Send {
+        project: given.project(&client)?,
+        card: card.clone(),
+        text: words.join(" "),
+        fresh: given.flag("fresh"),
+        follow: !given.flag("detach"),
+    };
+    let mut replies = client.stream(&request)?;
+    let runs = match replies.next() {
+        Some(Ok(Reply::Started { runs })) => runs,
+        Some(Err(why)) => return Err(why),
+        _ => return Err("the daemon gave a strange answer".into()),
+    };
+    for r in &runs {
+        if r.joined {
+            eprintln!("{} is already working (run {}) and gets this as soon as it can.", r.card, r.run);
+        } else if given.flag("detach") {
+            println!("run {} ({})", r.run, r.card);
+        }
+    }
+    if given.flag("detach") { Ok(ExitCode::SUCCESS) } else { follow(replies, runs.len() > 1) }
+}
+
+fn watch(paths: Paths, arguments: &[String]) -> Done {
+    let given = Given::read(arguments, &["project", "run"], &["all"])?;
+    given.no_more(0)?;
+    let client = Client::start(paths)?;
+    let run = given.number("run")?;
+    let after = (run.is_some() || given.flag("all")).then_some(0);
+    let replies = client.stream(&Request::Watch { project: given.project(&client)?, run, after, recent: None })?;
+    follow(replies, true)
+}
+
+/// Show events until there are no more. The exit code says how it ended; for more than one run, the worst counts.
+fn follow(replies: Replies, names: bool) -> Done {
+    let (mut show, mut worst) = (Show::new(names), None);
+    for reply in replies {
+        if let Reply::Event { event } = reply? {
+            if show.event(&event).is_err() {
+                return Ok(ExitCode::SUCCESS); // whoever was reading has gone, as with `| head`
+            }
+            if let What::Ended { state, .. } = event.what {
+                let code = match state {
+                    EndState::Done => 0,
+                    EndState::Stopped | EndState::Error => 1,
+                    EndState::Blocked => 2,
+                };
+                worst = worst.max(Some(code));
+            }
+        }
+    }
+    worst.map(ExitCode::from).ok_or("the daemon stopped".into())
+}

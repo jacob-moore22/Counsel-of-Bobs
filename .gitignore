@@ -1,4 +1,4 @@
-# Your own things: never on GitHub
+# The Python version's own things. Keep these lines: old copies still have them, and they must never be on GitHub
 config.json
 cards/*.json
 cards/removed/

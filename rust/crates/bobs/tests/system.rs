@@ -1,0 +1,800 @@
+//! The whole program: the real `bobs`, its daemon and the sandbox, with a pretend model server.
+
+use bobs_http::{Limits, Request, Responder, Server};
+use bobs_proto::json::{self, Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+struct Fixture {
+    top: PathBuf,
+    _server: Server,
+}
+
+impl Fixture {
+    /// `answer` gets the text of the last message, and what it returns is streamed.
+    fn new(answer: impl Fn(&str, Responder) + Send + Sync + 'static) -> Self {
+        Self::with(move |_, last, to| answer(last, to))
+    }
+
+    /// This one also gets the instructions.
+    fn with(answer: impl Fn(&str, &str, Responder) + Send + Sync + 'static) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let top = std::env::temp_dir().join(format!("bobs-system-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(top.join("shop/src")).unwrap();
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), Limits::default(), move |r: Request, to| {
+            if r.method == "GET" {
+                return to.send(200, "application/json", br#"{"data":[{"id":"pretend","max_model_len":32000}]}"#).unwrap();
+            }
+            let body: Value = json::from_slice(&r.body).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let text = |m: &Value| m["content"].as_str().unwrap().to_string();
+            answer(&text(&messages[0]), &text(messages.last().unwrap()), to);
+        });
+        let server = server.unwrap();
+        let f = Fixture { top, _server: server };
+        let url = format!("http://{}/v1", f._server.address());
+        f.ok(&["card", "add", &url, "qwen"]);
+        f.ok(&["project", "add", "."]);
+        f
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bobs"));
+        c.args(arguments).env("BOBS_HOME", self.top.join("home")).current_dir(self.top.join("shop"));
+        c
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command(arguments).output().unwrap()
+    }
+
+    fn ok(&self, arguments: &[&str]) -> String {
+        let done = self.run(arguments);
+        assert!(done.status.success(), "{arguments:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    }
+
+    fn fails(&self, arguments: &[&str]) -> String {
+        let done = self.run(arguments);
+        assert!(!done.status.success(), "{arguments:?} should fail: {done:?}");
+        String::from_utf8(done.stderr).unwrap() + &String::from_utf8(done.stdout).unwrap()
+    }
+
+    fn wait_until_idle(&self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !self.ok(&["status"]).contains("nothing") {
+            assert!(Instant::now() < end, "it never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.run(&["shutdown"]);
+        // Approved skills are locked.
+        let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&self.top).output();
+        let _ = fs::remove_dir_all(&self.top);
+    }
+}
+
+fn stream(to: Responder, deltas: &[Value]) {
+    let mut to = to.stream(200, "text/event-stream").unwrap();
+    for delta in deltas {
+        let _ = to.write(format!("data: {}\n\n", json!({"choices": [{"delta": delta}]})).as_bytes());
+    }
+    let _ = to.write(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+    let _ = to.finish();
+}
+
+fn say(to: Responder, text: &str) {
+    stream(to, &[json!({"content": text})]);
+}
+
+fn shell(to: Responder, command: &str) {
+    let arguments = json!({"command": command}).to_string();
+    stream(to, &[json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "run_shell", "arguments": arguments}}]})]);
+}
+
+#[test]
+fn a_card_changes_the_project_and_nothing_else() {
+    let f = Fixture::new(|last, to| match last {
+        "go" => shell(to, "echo made > src/new; echo bad > ../outside; echo ran"),
+        output if output.contains("ran") => say(to, "All \x1b[31mdone."),
+        other => say(to, &format!("got {other}")),
+    });
+    let shown = f.ok(&["send", "qwen", "go"]);
+    assert!(shown.contains("* run_shell: echo made") && shown.contains("\nran\n"), "{shown}");
+    assert!(shown.ends_with("All [31mdone.\n"), "control codes must not reach the terminal: {shown:?}");
+    assert_eq!(fs::read_to_string(f.top.join("shop/src/new")).unwrap(), "made\n");
+    assert!(!f.top.join("outside").exists());
+    assert!(f.ok(&["watch", "--run", "1"]).contains("> qwen (run 1): go"));
+    assert!(f.ok(&["send", "qwen", "more"]).contains("got more"));
+    assert!(f.fails(&["watch", "--run", "9"]).contains("no such run"));
+}
+
+#[test]
+fn output_shows_up_while_the_command_still_runs() {
+    let f = Fixture::new(|last, to| if last == "go" { shell(to, "echo early; sleep 3; echo late") } else { say(to, "ok") });
+    let mut child = f.command(&["send", "qwen", "go"]).stdout(Stdio::piped()).spawn().unwrap();
+    let start = Instant::now();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(Result::unwrap);
+    assert!(lines.any(|l| l == "early"));
+    assert!(start.elapsed() < Duration::from_secs(2), "it wasn't live");
+    assert!(lines.any(|l| l == "late"));
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn work_goes_on_without_a_watcher_and_can_be_stopped() {
+    let f = Fixture::new(|last, to| match last {
+        "short" => shell(to, "sleep 0.5; touch src/finished"),
+        "long" => shell(to, "echo begun; sleep 30; touch src/never"),
+        _ => say(to, "ok"),
+    });
+    let mut child = f.command(&["send", "qwen", "short"]).stdout(Stdio::piped()).spawn().unwrap();
+    assert!(BufReader::new(child.stdout.take().unwrap()).lines().any(|l| l.unwrap().contains("run_shell")));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    f.wait_until_idle();
+    assert!(f.top.join("shop/src/finished").exists());
+
+    f.ok(&["send", "--detach", "qwen", "long"]);
+    assert!(f.ok(&["status"]).contains("qwen is working"));
+    let start = Instant::now();
+    f.ok(&["stop"]);
+    f.wait_until_idle();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(f.fails(&["watch", "--run", "2"]).contains("Stopped."));
+    assert!(!f.top.join("shop/src/never").exists());
+}
+
+#[test]
+fn a_message_reaches_a_card_that_is_working() {
+    let f = Fixture::new(|last, to| match last {
+        "go" => shell(to, "sleep 1"),
+        "and this" => say(to, "saw it"),
+        _ => say(to, "missed it"),
+    });
+    f.ok(&["send", "--detach", "qwen", "go"]);
+    let shown = f.ok(&["send", "qwen", "and", "this"]);
+    assert!(shown.contains("saw it"), "{shown}");
+    assert!(f.fails(&["watch", "--run", "2"]).contains("no such run"), "it should have joined the first run");
+}
+
+#[test]
+fn a_killed_daemon_loses_nothing_that_was_stored() {
+    let f = Fixture::new(|last, to| match last {
+        "go" => shell(to, "echo begun; sleep 30; touch src/never"),
+        last => say(to, &format!("got {last}")),
+    });
+    let mut child = f.command(&["send", "qwen", "go"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    assert!(BufReader::new(child.stdout.take().unwrap()).lines().any(|l| l.unwrap() == "begun"));
+    let daemon = daemon_of(&f);
+    assert!(Command::new("kill").args(["-9", &daemon.to_string()]).status().unwrap().success());
+    assert!(!child.wait().unwrap().success());
+    assert!(f.ok(&["send", "qwen", "back"]).contains("got back"));
+    let shown = f.fails(&["watch", "--run", "1"]);
+    assert!(shown.contains("begun") && shown.contains("closed while this was running"), "{shown}");
+}
+
+/// The process that has this test's daemon log open as its output.
+fn daemon_of(f: &Fixture) -> u32 {
+    let log = f.top.join("home/data/daemon.log").canonicalize().unwrap();
+    let all = fs::read_dir("/proc").unwrap().flatten().filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok());
+    let mut ours = all.filter(|p| fs::read_link(format!("/proc/{p}/fd/2")).is_ok_and(|l| l == log));
+    ours.next().expect("the daemon isn't there")
+}
+
+/// A second card on the same pretend server.
+fn add_bob(f: &Fixture) {
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "bob"]);
+}
+
+#[test]
+fn everyone_answers_at_once_and_only_the_lead_changes_things() {
+    let f = Fixture::with(|about, last, to| {
+        let lead = about.contains("You are qwen,");
+        match last {
+            "hi all" => {
+                std::thread::sleep(Duration::from_millis(700));
+                say(to, if lead { "I lead." } else { "PASS" });
+            }
+            // Both try to write. Only the lead's sandbox lets it.
+            last if last.ends_with("make it") => shell(to, &format!("echo x > src/{}", if lead { "lead" } else { "other" })),
+            last if last.contains("Read-only") => say(to, "could not"),
+            _ => say(to, "did it"),
+        }
+    });
+    add_bob(&f);
+    assert_eq!(f.ok(&["roles"]), "qwen  lead  priority 10\nbob  worker  priority 10\n");
+    let start = Instant::now();
+    let shown = f.ok(&["send", "everyone", "hi all"]);
+    assert!(start.elapsed() < Duration::from_millis(1300), "they took turns");
+    assert!(shown.contains("qwen:\nI lead.") && shown.contains("bob:\nPASS"), "{shown}");
+    let shown = f.ok(&["send", "everyone", "make it"]);
+    assert!(shown.contains("qwen:\ndid it") && shown.contains("bob:\ncould not"), "{shown}");
+    assert!(f.top.join("shop/src/lead").exists() && !f.top.join("shop/src/other").exists());
+
+    f.ok(&["role", "bob", "lead,reviewer", "--priority", "7"]);
+    assert_eq!(f.ok(&["roles"]), "qwen  worker  priority 10\nbob  lead, reviewer  priority 7\n");
+    assert!(f.fails(&["role", "bob", "boss"]).contains("isn't a role"));
+}
+
+/// The lead hands out work: roles and priorities decide who gets it, only a worker may change files, and a card that
+/// fails is replaced by the next.
+#[test]
+fn the_lead_hands_work_to_the_best_free_card() {
+    let f = Fixture::with(|about, last, to| {
+        let me = about.split_once("You are ").unwrap().1.split_once(',').unwrap().0;
+        match (me, last) {
+            ("qwen", "build it") => {
+                let team = about.split_once("You can hand work").unwrap().1;
+                assert!(team.find("- cheap: worker, reviewer; priority 5").unwrap() < team.find("- bob: worker; priority 20").unwrap());
+                say(to, "I'll share this.\n\nHAND worker: write made\nHAND reviewer: try to write bad\nHAND researcher: dig");
+            }
+            ("qwen", last) if last.contains("what your team reports") => {
+                let all = ["## cheap\n\nmade by cheap", "## cheap\n\nI can only look", "Nobody else here has the role researcher"];
+                say(to, if all.iter().all(|t| last.contains(t)) { "All parts are in." } else { last });
+            }
+            ("qwen", "again") => say(to, "HAND worker: write second"),
+            (_, "write made") => shell(to, "echo x > src/made"),
+            (_, "try to write bad") => shell(to, "echo x > src/bad"),
+            (_, last) if last.contains("Read-only") => say(to, "I can only look"),
+            (who, _) => say(to, &format!("made by {who}")),
+        }
+    });
+    add_bob(&f);
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "cheap"]);
+    f.ok(&["role", "cheap", "worker,reviewer", "--priority", "5"]);
+    f.ok(&["role", "bob", "worker", "--priority", "20"]);
+    let shown = f.ok(&["send", "qwen", "build it"]);
+    assert!(shown.contains("cheap does this as worker (priority 5)") && shown.contains("All parts are in."), "{shown}");
+    assert!(f.top.join("shop/src/made").exists() && !f.top.join("shop/src/bad").exists());
+
+    // Its server is gone, so the next one by priority gets the work.
+    f.ok(&["card", "remove", "cheap"]);
+    let cards = f.top.join("home/config/cards.json");
+    f.ok(&["shutdown"]);
+    let mut all: Value = json::from_slice(&fs::read(&cards).unwrap()).unwrap();
+    let mut gone = all[1].clone();
+    (gone["name"], gone["url"]) = (json!("gone"), json!("http://127.0.0.1:9/v1"));
+    all.as_array_mut().unwrap().push(gone);
+    fs::write(&cards, json::to_vec(&all).unwrap()).unwrap();
+    f.ok(&["role", "gone", "worker", "--priority", "1"]);
+    let shown = f.ok(&["send", "qwen", "again"]);
+    assert!(shown.contains("gone failed") && shown.contains("bob does this as worker (priority 20)"), "{shown}");
+}
+
+#[test]
+fn nobody_reviews_their_own_work_if_there_is_someone_else() {
+    let f = Fixture::with(|about, last, to| match last {
+        "go" => say(to, "HAND worker: work"),
+        last if last.contains("worked") => say(to, "HAND reviewer: review"),
+        last if last.contains("## ") => say(to, "All done."),
+        "work" => say(to, "worked"),
+        _ => say(to, if about.contains("asks you to do this as reviewer") { "checked" } else { "wrong role" }),
+    });
+    add_bob(&f);
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "carol"]);
+    f.ok(&["role", "bob", "worker,reviewer", "--priority", "1"]);
+    f.ok(&["role", "carol", "worker,reviewer", "--priority", "9"]);
+    let shown = f.ok(&["send", "qwen", "go"]);
+    for want in ["bob does this as worker", "carol does this as reviewer", "carol to qwen: checked", "All done."] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+}
+
+#[test]
+fn stopping_the_lead_stops_its_helpers() {
+    let f = Fixture::with(|_, last, to| match last {
+        "go" => say(to, "HAND worker: slow"),
+        "slow" => shell(to, "echo begun; sleep 30"),
+        _ => say(to, "ok"),
+    });
+    add_bob(&f);
+    f.ok(&["send", "--detach", "qwen", "go"]);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !f.ok(&["status"]).contains("bob") {
+        assert!(Instant::now() < end, "bob never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.ok(&["stop", "qwen"]);
+    f.wait_until_idle();
+}
+
+#[test]
+fn a_card_knows_what_everyone_said_but_hears_it_once() {
+    let f = Fixture::new(|last, to| match last {
+        "the color is teal" => say(to, "Noted."),
+        // The question itself comes after the background.
+        last => say(
+            to,
+            &format!(
+                "teal={} noted={} asked={}",
+                last.contains("your owner: the color is teal"),
+                last.contains("Noted."),
+                last.ends_with("what color?")
+            ),
+        ),
+    });
+    f.ok(&["send", "everyone", "the color is teal"]);
+    assert!(f.ok(&["send", "qwen", "what color?"]).contains("teal=true noted=true asked=true"));
+    assert!(f.ok(&["send", "qwen", "what color?"]).contains("teal=false noted=false asked=true"));
+}
+
+#[test]
+fn while_one_card_changes_the_project_another_can_look() {
+    let f = Fixture::with(|about, last, to| match last {
+        "long" => shell(to, "echo begun; sleep 30"),
+        "look" if about.contains("not change anything") => shell(to, "echo x > src/bad; ls"),
+        "write" => shell(to, "echo x > src/good"),
+        last => say(to, if last.contains("Read-only") { "I can only look." } else { "ok" }),
+    });
+    add_bob(&f);
+    f.ok(&["send", "--detach", "qwen", "long"]);
+    let shown = f.ok(&["send", "bob", "look"]);
+    assert!(shown.contains("qwen is working in this project now") && shown.contains("I can only look."), "{shown}");
+    assert!(!f.top.join("shop/src/bad").exists());
+    assert!(f.fails(&["card", "remove", "qwen"]).contains("still working"));
+    assert!(f.fails(&["project", "remove", "shop"]).contains("still working"));
+    assert!(f.fails(&["stop", "bob"]).contains("nothing is working"));
+    f.ok(&["stop", "qwen"]);
+    f.wait_until_idle();
+    f.ok(&["send", "bob", "write"]);
+    assert!(f.top.join("shop/src/good").exists());
+    f.ok(&["project", "remove", "shop"]);
+    assert_eq!(f.ok(&["projects"]), "");
+    assert!(f.top.join("shop/src/good").exists(), "removing a project must not touch its folder");
+}
+
+#[test]
+fn an_idle_daemon_of_another_build_is_replaced() {
+    let f = Fixture::new(|_, to| say(to, "ok"));
+    let old = daemon_of(&f);
+    let copy = f.top.join("bobs-new");
+    fs::copy(env!("CARGO_BIN_EXE_bobs"), &copy).unwrap();
+    let mut c = Command::new(&copy);
+    c.arg("projects").env("BOBS_HOME", f.top.join("home")).current_dir(f.top.join("shop"));
+    // A process that another test starts just now can still have the copy open for writing.
+    let end = Instant::now() + Duration::from_secs(5);
+    let done = loop {
+        match c.output() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            done => break done.unwrap(),
+        }
+    };
+    assert!(done.status.success() && String::from_utf8_lossy(&done.stdout).contains("shop"), "{done:?}");
+    assert_ne!(daemon_of(&f), old);
+}
+
+/// A daemon that speaks an older protocol, and answers `Status` with this list of what's running.
+fn old_daemon(f: &Fixture, running: &'static str) -> Receiver<()> {
+    let (stopped, told) = channel();
+    f.ok(&["shutdown"]);
+    let socket = f.top.join("home/run/daemon.sock");
+    let _ = fs::remove_file(&socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let reply = format!(r#"{{"is":"status","protocol":1,"version":"0","build":"old","running":{running}}}"#);
+            let stop = line.contains("shutdown");
+            let _ = (&stream).write_all((if stop { r#"{"is":"ok"}"#.into() } else { reply } + "\n").as_bytes());
+            if stop {
+                return stopped.send(()).unwrap();
+            }
+        }
+    });
+    told
+}
+
+#[test]
+fn a_daemon_with_an_older_protocol_is_replaced_too() {
+    let f = Fixture::new(|_, to| say(to, "ok"));
+    let old = old_daemon(&f, "[]");
+    assert!(f.ok(&["projects"]).contains("shop"));
+    old.recv_timeout(Duration::from_secs(5)).expect("it was never asked to stop");
+    // Its work isn't cut off, but you can choose to.
+    let old = old_daemon(&f, r#"[{"unknown":"shape"}]"#);
+    assert!(f.fails(&["projects"]).contains("still working"));
+    f.ok(&["shutdown"]);
+    old.recv_timeout(Duration::from_secs(5)).expect("it was never asked to stop");
+    assert!(f.ok(&["projects"]).contains("shop"));
+}
+
+#[test]
+fn doctor_finds_nothing_wrong_until_something_is() {
+    let f = Fixture::new(|_, to| say(to, "ok"));
+    let said = f.ok(&["doctor"]);
+    assert!(said.contains("qwen: ok"), "{said}");
+    let cards = f.top.join("home/config/cards.json");
+    fs::write(&cards, fs::read_to_string(&cards).unwrap().replace("pretend", "gone")).unwrap();
+    assert!(f.fails(&["doctor"]).contains("doesn't have gone"));
+}
+
+#[test]
+fn folders_that_would_be_unsafe_are_refused() {
+    let f = Fixture::new(|_, to| say(to, "ok"));
+    let home = std::env::home_dir().unwrap();
+    for (folder, why) in
+        [(home.to_str().unwrap(), "home folder"), ("/", ""), ("..", "own files"), ("../home/data", "own files"), ("src", "overlaps")]
+    {
+        let said = f.fails(&["project", "add", folder, "x"]);
+        assert!(said.contains(why), "{folder}: {said}");
+    }
+    assert!(f.fails(&["project", "add", "/usr", "../x"]).contains("a name must be"));
+    assert!(f.fails(&["send", "nobody", "hi"]).contains("no card called nobody"));
+    assert!(f.fails(&["send", "qwen", ""]).contains("empty"));
+    assert_eq!(f.ok(&["projects"]).lines().count(), 1);
+}
+
+/// Ask the daemon, as the board does.
+fn ask(f: &Fixture, request: &Value) -> Value {
+    let mut socket = UnixStream::connect(f.top.join("home/run/daemon.sock")).unwrap();
+    socket.write_all(format!("{request}\n").as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    json::from_str(&line).unwrap()
+}
+
+#[test]
+fn a_skill_made_in_one_project_reaches_the_others_once_approved() {
+    let f = Fixture::with(|about, last, to| {
+        let folder = |after: &str| about.split_once(after).unwrap().1.split_once("/NAME/").unwrap().0.to_string();
+        let make = |body: &str| {
+            let head = "---\\nname: tables\\ndescription: How to make tables\\n---\\n";
+            format!("mkdir -p {0}/tables && printf -- '{head}{body}\\n' > {0}/tables/SKILL.md", folder("Put it in "))
+        };
+        match last {
+            "make one" => shell(to, &make("Use pipes.")),
+            // The first try has a key in it, the second hasn't.
+            last if last.starts_with("make a bad one") => shell(to, &(make(&format!("ghp_{}", "a1b2c3d4".repeat(5))) + "; echo first try")),
+            last if last.contains("first try") => say(to, "What I did."),
+            last if last.contains("can't be used: SKILL.md seems to have a key") => shell(to, &make("Use dots.")),
+            last if last.starts_with("list") => {
+                say(to, if about.contains("- tables: How to make tables") { "tables is there" } else { "no tables" })
+            }
+            // The pointer that `/tables` gives must work inside the sandbox, and not allow changes.
+            last if last.starts_with("use /tables") => {
+                let path = last.split_once("Read ").unwrap().1.split_once(" first").unwrap().0;
+                shell(to, &format!("cat {path}; echo bad >> {path} || echo locked"));
+            }
+            last if last.contains("Use ") => say(to, last),
+            _ => say(to, "My report."),
+        }
+    });
+    fs::create_dir(f.top.join("blog")).unwrap();
+    f.ok(&["project", "add", "../blog"]);
+    let shown = f.ok(&["send", "qwen", "make one"]);
+    assert!(shown.contains("qwen made the skill tables") && shown.contains("My report."), "{shown}");
+    assert!(f.ok(&["send", "qwen", "list"]).contains("tables is there"), "it works at once where it was made");
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
+    let shown = f.ok(&["send", "qwen", "use /tables"]);
+    assert!(shown.contains("Use pipes.") && shown.contains("locked"), "{shown}");
+
+    assert!(f.ok(&["skills"]).contains("tables  (waits for you, from qwen)"));
+    assert!(f.fails(&["skill", "approve", "tables"]).contains("only you can approve"), "an agent could run that");
+    let seen = ask(&f, &json!({"do": "skill", "id": "in.shop.tables"}));
+    let version = seen["skill"]["version"].as_u64().unwrap_or_else(|| panic!("{seen}"));
+    let approve = |version: u64| ask(&f, &json!({"do": "approve_skill", "id": "in.shop.tables", "version": version}));
+    assert!(approve(version ^ 1)["message"].as_str().unwrap().contains("changed since"));
+    assert_eq!(approve(version)["message"], Value::Null);
+    // It stays on where it was made. Elsewhere it's up to the owner, who can name it without switching it on.
+    assert!(f.ok(&["send", "--fresh", "qwen", "list"]).contains("tables is there"));
+    assert!(f.ok(&["skills"]).contains("tables  (on in shop)"));
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
+    assert!(f.ok(&["send", "--project", "blog", "qwen", "use /tables"]).contains("locked"));
+    assert!(f.top.join("home/skills/tables/SKILL.md").exists());
+
+    f.ok(&["skill", "on", "tables", "--project", "blog"]);
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("tables is there"));
+    f.ok(&["skill", "off", "tables", "--project", "blog"]);
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
+    fs::create_dir(f.top.join("wiki")).unwrap();
+    assert!(f.fails(&["project", "add", "../wiki", "--skills", "nothing"]).contains("no shared skill nothing"));
+    f.ok(&["project", "add", "../wiki", "--skills", "tables"]);
+    assert!(f.ok(&["send", "--project", "wiki", "qwen", "list"]).contains("tables is there"));
+
+    // Projects from when skills were on by default keep what they used.
+    f.ok(&["shutdown"]);
+    let file = f.top.join("home/config/projects.json");
+    let mut stored: Value = json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    for p in stored.as_array_mut().unwrap() {
+        p.as_object_mut().unwrap().remove("skills");
+        p["skills_off"] = if p["name"] == "wiki" { json!(["tables"]) } else { json!([]) };
+    }
+    fs::write(&file, stored.to_string()).unwrap();
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("tables is there"));
+    assert!(f.ok(&["send", "--project", "wiki", "--fresh", "qwen", "list"]).contains("no tables"));
+
+    let shown = f.ok(&["send", "qwen", "make a bad one"]);
+    assert!(shown.contains("qwen made the skill tables"), "{shown}");
+    // What counts as its answer is the report, and not what it said about correcting the skill.
+    let events = fs::read_to_string(f.top.join("home/data/projects/shop/events.jsonl")).unwrap();
+    assert!(events.lines().last().unwrap().contains("What I did."), "{events}");
+    let shown = f.ok(&["skill", "show", "tables"]);
+    assert!(shown.contains("- Use pipes.") && shown.contains("+ Use dots.") && !shown.contains("ghp_"), "{shown}");
+    f.ok(&["skill", "reject", "tables"]);
+    f.ok(&["skill", "remove", "tables"]);
+    assert!(!f.ok(&["skills"]).contains("tables") && !f.top.join("home/skills/tables").exists());
+}
+
+/// Which part of a job an agent was asked to do.
+fn part(about: &str) -> &'static str {
+    let all = [
+        ("You plan a job now", "plan"),
+        ("You do one step", "work"),
+        ("You check what others did", "review"),
+        ("just finished a job", "finish"),
+    ];
+    all.iter().find(|(text, _)| about.contains(text)).map_or("chat", |(_, part)| part)
+}
+
+const PLAN: &str =
+    r#"{"title": "Two files", "steps": [{"id": "a", "task": "write one"}, {"id": "b", "task": "write two", "needs": ["a"]}]}"#;
+
+#[test]
+fn a_job_is_planned_done_reviewed_fixed_and_learned_from() {
+    let f = Fixture::with(|about, last, to| {
+        let me = about.split_once("You are ").unwrap().1.split_once(',').unwrap().0;
+        match (part(about), last) {
+            ("plan", last) if last.contains("can't be used as a plan") => say(to, PLAN),
+            ("plan", last) if last.contains("make two") => say(to, "Sure, I'll do that."),
+            ("plan", _) => say(to, if about.contains("needs an empty line") { "BLOCKED: it knows" } else { "BLOCKED: it forgot" }),
+            ("work", last) if last.contains(":\n\nwrite one") => shell(to, "echo one > src/one"),
+            ("work", last) if last.contains(":\n\nwrite two") => shell(to, "cat src/one; echo two > src/two"),
+            ("work", last) if last.contains("sent the work back") => shell(to, "echo >> src/two"),
+            // It can look, but not change anything.
+            ("review", last) if last.contains("Check this") => shell(to, "echo x > src/bad; echo lines: $(wc -l < src/two)"),
+            ("review", last) if last.contains("lines: 1") => say(to, "It needs an empty line.\nVERDICT: FIX"),
+            ("review", _) => say(to, "VERDICT: PASS"),
+            ("finish", last) => {
+                let all = ["Fix what the review found, by qwen", "It needs an empty line.", "VERDICT: PASS"];
+                let text = if all.iter().all(|t| last.contains(t)) { "Made both." } else { last };
+                say(to, &format!("{text}\nREMEMBER lesson: src/two needs an empty line at the end."));
+            }
+            (_, _) => say(to, &format!("{me} did it")),
+        }
+    });
+    add_bob(&f);
+    f.ok(&["card", "add", &format!("http://{}/v1", f._server.address()), "zoe"]);
+    f.ok(&["role", "bob", "reviewer"]);
+    f.ok(&["role", "zoe", "lead"]);
+    let shown = f.ok(&["job", "new", "make", "two"]);
+    for want in [
+        "plan     Make a plan: zoe, done",
+        "1        write one: qwen, done",
+        "review1  Review the work: bob, done",
+        "fix1",
+        "review2",
+        "\nMade both.\n",
+    ] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    assert_eq!(fs::read_to_string(f.top.join("shop/src/two")).unwrap(), "two\n\n");
+    assert!(!f.top.join("shop/src/bad").exists());
+    assert!(f.ok(&["jobs"]).contains("1  Two files  [done]") && f.ok(&["job", "show", "1"]).contains("=== fix1"));
+    let memory = f.ok(&["memory"]);
+    assert!(memory.contains("[lesson, ") && memory.contains("from job 1 by zoe") && memory.contains("needs an empty line"), "{memory}");
+    assert!(f.top.join("shop/.bobs/memory/src-two-needs-empty-line-at-end.md").exists());
+
+    // The next job, with another lead, starts with what the first one learned.
+    f.ok(&["role", "bob", "lead"]);
+    let shown = f.fails(&["job", "new", "change two"]);
+    assert!(shown.contains("bob, waits for your answer") && shown.contains("it knows"), "{shown}");
+    f.ok(&["memory", "retire", "src-two-needs-empty-line-at-end"]);
+    assert!(f.fails(&["job", "answer", "2", "go on"]).contains("it forgot"));
+    assert!(f.ok(&["memory", "--all"]).contains("retired: by you"));
+}
+
+#[test]
+fn a_job_goes_on_after_the_daemon_was_killed_but_waits_after_a_shutdown() {
+    let f = Fixture::with(|about, last, to| match (part(about), last) {
+        ("plan", _) => say(to, PLAN),
+        ("work", last) if last.contains(":\n\nwrite one") => shell(to, "echo one >> src/one"),
+        // The first time takes too long.
+        ("work", last) if last.contains(":\n\nwrite two") => {
+            shell(to, "if [ -e src/begun ]; then echo two > src/two; else touch src/begun; sleep 30; fi")
+        }
+        _ => say(to, "ok"),
+    });
+    let wait = |path: &str| {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !f.top.join("shop/src").join(path).exists() {
+            assert!(Instant::now() < end, "{path} never came: {}", f.ok(&["job", "show", "1"]));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    f.ok(&["job", "new", "--detach", "make two"]);
+    wait("begun");
+    assert!(Command::new("kill").args(["-9", &daemon_of(&f).to_string()]).status().unwrap().success());
+    // Anything that starts the daemon makes it go on, and what was done isn't done again.
+    let shown = f.ok(&["job", "watch", "1"]);
+    assert!(shown.contains("finish"), "{shown}");
+    assert_eq!(fs::read_to_string(f.top.join("shop/src/one")).unwrap(), "one\n");
+    assert!(f.top.join("shop/src/two").exists());
+
+    fs::remove_file(f.top.join("shop/src/begun")).unwrap();
+    f.ok(&["job", "new", "--detach", "again"]);
+    wait("begun");
+    f.ok(&["shutdown"]);
+    assert!(f.ok(&["jobs"]).contains("[stopped: bobs was shut down]"));
+    assert!(f.ok(&["status"]).contains("nothing is working"));
+    assert!(f.ok(&["job", "resume", "2"]).contains("finish"));
+    f.ok(&["job", "new", "--detach", "third"]);
+    f.ok(&["stop"]);
+    assert!(f.ok(&["jobs"]).contains("[stopped]"));
+    f.wait_until_idle();
+    f.ok(&["project", "remove", "shop"]);
+}
+
+#[test]
+fn agents_remember_what_the_owner_tells_them() {
+    let f = Fixture::with(|about, last, to| match last {
+        last if last.starts_with("prices") => say(to, "Will do.\nREMEMBER convention: Prices are in cents."),
+        last if last.starts_with("no longer") => say(to, "FORGET prices-are-in-cents: they are in euros now"),
+        _ => say(to, if about.contains("(convention, ") && about.contains("Prices are in cents.") { "in cents" } else { "no idea" }),
+    });
+    add_bob(&f);
+    assert!(f.ok(&["send", "qwen", "prices are in cents, remember that"]).contains("Remembered for this project (convention)"));
+    assert!(f.ok(&["send", "bob", "how do we keep prices?"]).contains("in cents"));
+    f.ok(&["memory", "pin", "prices-are-in-cents"]);
+    assert!(f.ok(&["send", "bob", "no longer"]).contains("is pinned, so it stays"));
+    f.ok(&["memory", "unpin", "prices-are-in-cents"]);
+    assert!(f.ok(&["send", "bob", "no longer"]).contains("Retired the note"));
+    assert!(f.ok(&["send", "bob", "how do we keep prices?"]).contains("no idea"));
+    assert!(f.fails(&["memory", "add", "--kind", "idea", "x"]).contains("isn't a kind"));
+}
+
+#[test]
+fn a_job_that_waits_for_its_agent_does_nothing_meanwhile() {
+    let f = Fixture::with(|_, _, to| shell(to, "sleep 1"));
+    f.ok(&["job", "new", "--detach", "make two"]);
+    let ticks = || {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", daemon_of(&f))).unwrap();
+        let after: Vec<u64> = stat.rsplit_once(')').unwrap().1.split_whitespace().skip(11).take(2).map(|n| n.parse().unwrap()).collect();
+        after[0] + after[1]
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let before = ticks();
+    std::thread::sleep(Duration::from_millis(500));
+    // A tick is 10 ms.
+    assert!(ticks() - before < 15, "the daemon was busy for {} ticks", ticks() - before);
+}
+
+#[test]
+fn nothing_is_left_of_an_agent_after_the_daemon_was_killed() {
+    let f = Fixture::with(|_, _, to| say(to, "ok"));
+    // A program that won't end when it's asked to, with a command that left its process group.
+    let program = f.top.join("claude");
+    let script = "#!/bin/sh\ntrap '' TERM\nsetsid sh -c 'for i in $(seq 500); do echo x >> src/ticks; sleep 0.02; done' &\nwait\n";
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    f.ok(&["card", "add", "claude", "opus", "--program", program.to_str().unwrap()]);
+    f.ok(&["send", "opus", "--detach", "go"]);
+    let ticks = || fs::metadata(f.top.join("shop/src/ticks")).map_or(0, |m| m.len());
+    let end = Instant::now() + Duration::from_secs(5);
+    while ticks() == 0 {
+        assert!(Instant::now() < end, "it never began");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(Command::new("kill").args(["-9", &daemon_of(&f).to_string()]).status().unwrap().success());
+    std::thread::sleep(Duration::from_millis(100));
+    let before = ticks();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(ticks() > before, "this should show that it does go on without a daemon");
+    f.ok(&["jobs"]);
+    let after = ticks();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(ticks(), after);
+}
+
+/// Run a command and type this.
+fn typed(mut command: Command, input: &str) -> String {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let done = child.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    String::from_utf8(done.stdout).unwrap()
+}
+
+#[test]
+fn the_python_versions_things_come_over_once_you_say_so() {
+    let f = Fixture::with(|about, _, to| say(to, if about.contains("name is Sam. Likes tea.") { "hello Sam" } else { "who?" }));
+    let old = f.top.join("old");
+    let put = |path: &str, text: &str| {
+        fs::create_dir_all(old.join(path).parent().unwrap()).unwrap();
+        fs::write(old.join(path), text).unwrap();
+    };
+    let server = format!(r#"{{"harness": "openai_api", "url": "http://{}/v1", "model": "pretend"}}"#, f._server.address());
+    put("cards/qwen.json", r#"{"harness": "claude_code", "settings": "~/x.json", "roles": ["lead", "reviewer"], "priority": 7}"#);
+    put("cards/bob.json", &server);
+    put("cards/zed.json", r#"{"harness": "claude_code", "settings": "~/x.json"}"#);
+    put("cards/agy.json", r#"{"harness": "antigravity"}"#);
+    put("config.json", r#"{"owner": "Sam", "about_owner": "Likes tea."}"#);
+    put(
+        "data/lessons/LESSONS.md",
+        "- L1 [all] {any} (seen 1x, last 2026-12-24) First.\n- L2 [all] {any} (seen 1x, last 2026-12-24) Second one.\n",
+    );
+    put("data/chat/qwen.md", "hi");
+    put("data/jobs/j1/job.json", r#"{"title": "T", "asked": "do it", "steps": [{"title": "S", "card": "qwen", "report": "did it"}]}"#);
+    put("data/jobs/j1/work/a.txt", "a");
+    put("data/jobs/j1/work/tmp/b.txt", "b");
+    std::os::unix::fs::symlink("/etc/passwd", old.join("data/jobs/j1/work/link")).unwrap();
+    let import = |input: &str| typed(f.command(&["import", old.to_str().unwrap()]), input);
+
+    // Without an answer, nothing comes over.
+    import("");
+    assert!(!f.ok(&["cards"]).contains("bob") && f.ok(&["memory"]).is_empty() && f.ok(&["about"]).contains("nothing yet"));
+    // Card, about you, roles, first lesson no and second yes, history.
+    let shown = import("y\ny\ny\nn\ny\ny\n");
+    for want in ["qwen: you have a card", "zed: not brought over", "agy: not brought over", "1 taken over", "3 files copied"] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    assert!(f.ok(&["cards"]).contains("bob  pretend"));
+    assert!(f.ok(&["roles"]).contains("qwen  lead, reviewer  priority 7"), "{}", f.ok(&["roles"]));
+    let memory = f.ok(&["memory"]);
+    assert!(memory.contains("Second one.") && !memory.contains("First."));
+    let kept = f.top.join("home/data/from-python");
+    assert!(fs::read_to_string(kept.join("jobs/j1/report.md")).unwrap().contains("## S (qwen)\n\ndid it"));
+    assert!(kept.join("chats/qwen.md").exists() && kept.join("jobs/j1/files/a.txt").exists());
+    assert!(!kept.join("jobs/j1/files/tmp").exists() && !kept.join("jobs/j1/files/link").exists());
+    assert!(f.ok(&["send", "qwen", "who am I?"]).contains("hello Sam"));
+    // The second time, only what wasn't taken is asked about.
+    assert!(!import("").contains("Copy them?"));
+
+    f.ok(&["about", "--clear"]);
+    assert!(f.ok(&["send", "qwen", "who am I?"]).contains("who?"));
+    fs::remove_dir_all(f.top.join("shop")).unwrap();
+    let mut doctor = f.command(&["doctor"]);
+    let done = doctor.current_dir(&f.top).output().unwrap();
+    assert!(!done.status.success() && String::from_utf8(done.stdout).unwrap().contains("project shop: "));
+    fs::create_dir_all(f.top.join("shop")).unwrap(); // commands run there, also the one that cleans up
+}
+
+#[test]
+fn the_service_starts_the_daemon_and_leaves_other_copies_alone() {
+    // A pretend systemctl, which starts what the service says.
+    let top = std::env::temp_dir().join(format!("bobs-service-{}", std::process::id()));
+    fs::create_dir_all(top.join("bin")).unwrap();
+    let script = "#!/bin/sh\necho \"$*\" >> \"$HOME/calls\"\ncase \"$2\" in start|restart)\n\
+        run=$(sed -n 's/^ExecStart=\"\\(.*\\)\" daemon$/\\1/p' \"$HOME/.config/systemd/user/bobs.service\")\n\
+        \"$run\" daemon > /dev/null 2>&1 &\nesac\n";
+    fs::write(top.join("bin/systemctl"), script).unwrap();
+    fs::set_permissions(top.join("bin/systemctl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let bobs = |arguments: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bobs"));
+        c.args(arguments).env("HOME", &top).env("PATH", format!("{}:/usr/bin:/bin", top.join("bin").display()));
+        for name in ["BOBS_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            c.env_remove(name);
+        }
+        let done = c.output().unwrap();
+        (done.status.success(), String::from_utf8(done.stdout).unwrap() + &String::from_utf8(done.stderr).unwrap())
+    };
+    let calls = || fs::read_to_string(top.join("calls")).unwrap_or_default();
+    assert!(bobs(&["status"]).1.contains("isn't running") && bobs(&["service"]).1.starts_with("off"));
+    assert!(bobs(&["service", "on"]).0);
+    assert!(bobs(&["service"]).1.starts_with("on") && bobs(&["status"]).1.contains("nothing is working"));
+    assert_eq!(calls(), "--user daemon-reload\n--user enable bobs.service\n--user start bobs.service\n");
+    // From now on, whatever needs the daemon starts it this way.
+    assert!(bobs(&["shutdown"]).0 && bobs(&["projects"]).0);
+    assert!(calls().ends_with("start bobs.service\n--user start bobs.service\n"), "{}", calls());
+    assert!(bobs(&["service", "off"]).0 && bobs(&["status"]).1.contains("nothing is working"));
+    assert!(bobs(&["shutdown"]).0);
+    let file = top.join(".config/systemd/user/bobs.service");
+    assert!(!file.exists());
+    fs::write(&file, "[Service]\nExecStart=\"/other/bobs\" daemon\n").unwrap();
+    assert!(bobs(&["service", "on"]).1.contains("/other/bobs") && !bobs(&["service", "off"]).0);
+    assert!(fs::read_to_string(&file).unwrap().contains("/other/bobs"));
+    // Approved skills are locked.
+    Command::new("chmod").args(["-R", "u+w"]).arg(&top).status().unwrap();
+    fs::remove_dir_all(&top).unwrap();
+}

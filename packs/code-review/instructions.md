@@ -1,6 +1,0 @@
-- Don't change the code. The result is a report file, review.md, in your folder (or the file the step names).
-- Read the code itself, and the code that calls it. Run things if that settles a question.
-- Look for bugs first: wrong results, crashes, lost data, security holes, race conditions. Then missing tests. Style comes last, and only if it hides a problem.
-- For each finding: file and line, what goes wrong, the input or situation that causes it, and a suggested fix. Most serious first.
-- Report only what you can explain. Mark anything you suspect but couldn't confirm.
-- If you found nothing serious, say that plainly.

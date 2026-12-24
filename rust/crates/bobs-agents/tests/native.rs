@@ -1,0 +1,338 @@
+//! The loop with a model that follows a script. The tools are real and run in the real sandbox.
+
+use bobs_agents::{End, Host, NativeLoop, Settings, Turn};
+use bobs_models::{Answer, Ask, Content, Error, Function, Message, Model, Piece, Role, ToolCall};
+use bobs_proto::{EndState, Stop, What, json};
+use bobs_sandbox::{Rules, Sandbox};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+type Reply = Result<Answer, Error>;
+
+/// Gives the next answer from the script, and keeps what it was asked.
+struct Script {
+    replies: Mutex<Vec<Reply>>,
+    asked: Mutex<Vec<Vec<Message>>>,
+    /// Bytes of text that make one token.
+    token: usize,
+}
+
+impl Script {
+    fn tokens(&self, messages: &[Message]) -> usize {
+        messages.iter().map(|m| m.text().len()).sum::<usize>() / self.token
+    }
+}
+
+impl Model for Script {
+    fn answer(&self, ask: &Ask, stop: &Stop, piece: &mut dyn FnMut(Piece)) -> Reply {
+        assert!(!stop.is_stopped(), "asked after it was stopped");
+        self.asked.lock().unwrap().push(ask.messages.to_vec());
+        let mut replies = self.replies.lock().unwrap();
+        assert!(!replies.is_empty(), "asked more often than the script expects");
+        let mut reply = replies.remove(0);
+        if let Ok(answer) = &mut reply {
+            answer.prompt_tokens = self.tokens(ask.messages) as u64;
+            piece(Piece::Text(&answer.text));
+        }
+        reply
+    }
+}
+
+fn say(text: &str) -> Reply {
+    Ok(Answer { text: text.into(), completion_tokens: 5, ..Answer::default() })
+}
+
+fn call(name: &str, arguments: json::Value) -> Reply {
+    calls(&[(name, arguments.to_string())])
+}
+
+fn calls(all: &[(&str, String)]) -> Reply {
+    let calls = all.iter().enumerate().map(|(i, (name, arguments))| ToolCall {
+        id: format!("id{i}"),
+        kind: "function".into(),
+        function: Function { name: (*name).into(), arguments: arguments.clone() },
+    });
+    Ok(Answer { calls: calls.collect(), ..Answer::default() })
+}
+
+fn shell(command: &str) -> Reply {
+    call("run_shell", json::json!({"command": command}))
+}
+
+fn turn(ask: &str) -> Turn {
+    Turn { about: "You are qwen.".into(), ask: ask.into(), changes: true, ..Turn::default() }
+}
+
+type OnEvent = Box<dyn Fn(&What, &Stop)>;
+
+struct Fixture {
+    top: PathBuf,
+    model: Script,
+    settings: Settings,
+    events: Mutex<Vec<What>>,
+    inbox: Mutex<Vec<String>>,
+    saved: Mutex<Vec<Message>>,
+    stop: Stop,
+    on_event: OnEvent,
+}
+
+impl Host for Fixture {
+    fn event(&self, what: What) {
+        (self.on_event)(&what, &self.stop);
+        self.events.lock().unwrap().push(what);
+    }
+
+    fn messages(&self) -> Vec<String> {
+        std::mem::take(&mut self.inbox.lock().unwrap())
+    }
+
+    fn save(&self, conversation: &[Message]) {
+        *self.saved.lock().unwrap() = conversation.to_vec();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.top);
+    }
+}
+
+impl Fixture {
+    fn new(replies: Vec<Reply>) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let top = std::env::temp_dir().join(format!("bobs-agents-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(top.join("project")).unwrap();
+        Fixture {
+            top,
+            model: Script { replies: Mutex::new(replies), asked: Mutex::default(), token: 3 },
+            settings: Settings { retry: Duration::from_millis(1), ..Settings::default() },
+            events: Mutex::default(),
+            inbox: Mutex::default(),
+            saved: Mutex::default(),
+            stop: Stop::new(),
+            on_event: Box::new(|_, _| ()),
+        }
+    }
+
+    fn run(&self, ask: &str) -> End {
+        let sandbox = Sandbox::new(&self.top.join("project"), &self.top.join("private"), Rules::default()).unwrap();
+        let agent = NativeLoop { model: &self.model, sandbox: &sandbox, settings: self.settings };
+        let conversation = self.saved.lock().unwrap().clone();
+        let end = agent.run(&turn(ask), conversation, self, &self.stop);
+        if end.state != EndState::Stopped {
+            assert!(self.model.replies.lock().unwrap().is_empty(), "the script wasn't finished: {end:?}");
+        }
+        end
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.top.join("project").join(name)
+    }
+
+    /// What the model got back from its tools.
+    fn outputs(&self) -> Vec<String> {
+        self.saved.lock().unwrap().iter().filter(|m| m.role == Role::Tool).map(|m| m.text().to_string()).collect()
+    }
+
+    fn has(&self, test: impl Fn(&What) -> bool) -> bool {
+        self.events.lock().unwrap().iter().any(test)
+    }
+}
+
+#[test]
+fn does_the_work_and_reports() {
+    let f = Fixture::new(vec![
+        call("write_file", json::json!({"path": "src/a.txt", "content": "one\ntwo\nthree\n"})),
+        call("edit_file", json::json!({"path": "src/a.txt", "old_text": "two", "new_text": "2"})),
+        call("read_file", json::json!({"path": "src/a.txt", "first_line": 2, "lines": 1})),
+        shell("cat src/a.txt; echo oops >&2; exit 4"),
+        say("All done."),
+    ]);
+    assert_eq!(f.run("go"), End { state: EndState::Done, text: "All done.".into() });
+    assert_eq!(fs::read_to_string(f.file("src/a.txt")).unwrap(), "one\n2\nthree\n");
+    assert_eq!(f.outputs(), ["[wrote 14 bytes]", "[changed]", "2\n\n[lines 2 to 2 of 3]", "one\n2\nthree\noops\n[exit code 4]"]);
+    assert!(f.has(|w| matches!(w, What::ToolOutput { text, .. } if text.contains("three"))));
+    assert!(f.has(|w| matches!(w, What::ToolEnded { ok: false, .. })));
+    assert!(f.has(|w| matches!(w, What::ToolStarted { name, detail, .. } if name == "write_file" && detail == "src/a.txt")));
+}
+
+#[test]
+fn file_tools_stay_inside_the_project() {
+    let f = Fixture::new(vec![
+        call("read_file", json::json!({"path": "../secret"})),
+        call("write_file", json::json!({"path": "../made", "content": "x"})),
+        call("edit_file", json::json!({"path": "link", "old_text": "secret", "new_text": "x"})),
+        say("ok"),
+    ]);
+    fs::write(f.top.join("secret"), "secret").unwrap();
+    std::os::unix::fs::symlink(f.top.join("secret"), f.file("link")).unwrap();
+    f.run("go");
+    assert!(!f.top.join("made").exists());
+    assert_eq!(fs::read_to_string(f.top.join("secret")).unwrap(), "secret");
+    let outputs = f.outputs();
+    assert!(outputs[1].contains("won't get it"), "{outputs:?}");
+    assert!(outputs[0].contains("No such file") && outputs[2].contains("No such file"), "{outputs:?}");
+}
+
+#[test]
+fn mistakes_go_back_to_the_model() {
+    let f = Fixture::new(vec![
+        calls(&[("run_shell", "{\"command\": \"ec".into()), ("run_shell", "{}".into()), ("fly", "{\"path\": \"x\"}".into())]),
+        call("edit_file", json::json!({"path": "a", "old_text": "x", "new_text": "y"})),
+        call("edit_file", json::json!({"path": "a", "old_text": "nope", "new_text": "y"})),
+        call("write_file", json::json!({"path": "a"})),
+        call("view_image", json::json!({"path": "a"})),
+        call("read_file", json::json!({"path": "bin"})),
+        say("ok"),
+    ]);
+    fs::write(f.file("a"), "x x").unwrap();
+    fs::write(f.file("bin"), b"\0\x01").unwrap();
+    f.run("go");
+    let outputs = f.outputs();
+    for (output, want) in outputs.iter().zip([
+        "valid JSON",
+        "missing",
+        "no tool called fly",
+        "2 times",
+        "isn't in the file",
+        "content is missing",
+        "no tool called",
+        "isn't a text file",
+    ]) {
+        assert!(output.contains(want), "{output} should say {want}");
+    }
+    assert_eq!((outputs.len(), fs::read_to_string(f.file("a")).unwrap().as_str()), (8, "x x"));
+}
+
+#[test]
+fn blocked_empty_and_unfinished_answers() {
+    let f = Fixture::new(vec![say(""), say("Here is what I'll do:"), say("**BLOCKED:** which color?")]);
+    assert_eq!(f.run("go").state, EndState::Blocked);
+    let f = Fixture::new(vec![say("<think>BLOCKED: hm</think>\nFine.")]);
+    assert_eq!(f.run("go"), End { state: EndState::Done, text: "Fine.".into() });
+    let f = Fixture::new((0..5).map(|_| say(" ")).collect());
+    assert_eq!(f.run("go").state, EndState::Error);
+    let f = Fixture::new(vec![Ok(Answer { text: "half".into(), cut: true, ..Answer::default() }), say("whole")]);
+    assert_eq!(f.run("go").text, "whole");
+}
+
+#[test]
+fn a_broken_server_is_asked_again_but_not_for_ever() {
+    let broken = || Err(Error::CutOff("gone".into()));
+    let f = Fixture::new(vec![broken(), Err(Error::Busy("x".into())), say("ok")]);
+    assert_eq!(f.run("go").state, EndState::Done);
+    assert!(f.has(|w| matches!(w, What::Note { text } if text.contains("Asking again"))));
+    let f = Fixture::new(vec![broken(), broken(), broken()]);
+    assert_eq!(f.run("go").state, EndState::Error);
+    let f = Fixture::new(vec![Err(Error::Refused("no such model".into()))]);
+    assert!(f.run("go").text.contains("no such model"));
+}
+
+#[test]
+fn stopping_ends_a_command_and_the_run_can_go_on_later() {
+    let mut f = Fixture::new(vec![calls(&[
+        ("run_shell", json::json!({"command": "echo started; sleep 30"}).to_string()),
+        ("run_shell", json::json!({"command": "touch never"}).to_string()),
+    ])]);
+    f.on_event = Box::new(|what, stop| {
+        if matches!(what, What::ToolOutput { .. }) {
+            stop.stop();
+        }
+    });
+    let start = Instant::now();
+    assert_eq!(f.run("go").state, EndState::Stopped);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!f.file("never").exists());
+
+    f.on_event = Box::new(|_, _| ());
+    f.stop = Stop::new();
+    *f.model.replies.lock().unwrap() = vec![say("back")];
+    assert_eq!(f.run("carry on").state, EndState::Done);
+    let asked = f.model.asked.lock().unwrap();
+    let last = asked.last().unwrap();
+    let roles: Vec<_> = last.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::System, Role::User, Role::Assistant, Role::Tool, Role::Tool, Role::User]);
+    assert!(last[4].text().contains("interrupted"));
+}
+
+#[test]
+fn messages_reach_it_while_it_works() {
+    let f = Fixture::new(vec![shell("echo hi"), say("Finished.")]);
+    f.inbox.lock().unwrap().push("also this".into());
+    assert_eq!(f.run("go").state, EndState::Done);
+    let first = f.model.asked.lock().unwrap()[0].iter().map(|m| m.text().to_string()).collect::<Vec<_>>();
+    assert_eq!(first[1..], ["go", "also this"]);
+}
+
+#[test]
+fn a_message_during_the_last_answer_isnt_lost() {
+    struct Late<'a>(&'a Fixture, Mutex<u32>);
+    impl Host for Late<'_> {
+        fn event(&self, what: What) {
+            self.0.event(what);
+        }
+        fn messages(&self) -> Vec<String> {
+            let mut asked = self.1.lock().unwrap();
+            *asked += 1;
+            if *asked == 2 { vec!["one more thing".into()] } else { Vec::new() } // the second time is after the answer
+        }
+        fn save(&self, conversation: &[Message]) {
+            self.0.save(conversation);
+        }
+    }
+    let f = Fixture::new(vec![say("Finished."), say("Did that too.")]);
+    let sandbox = Sandbox::new(&f.top.join("project"), &f.top.join("private"), Rules::default()).unwrap();
+    let agent = NativeLoop { model: &f.model, sandbox: &sandbox, settings: f.settings };
+    let end = agent.run(&turn("go"), Vec::new(), &Late(&f, Mutex::new(0)), &f.stop);
+    assert_eq!(end.text, "Did that too.");
+    assert_eq!(f.model.asked.lock().unwrap()[1].last().unwrap().text(), "one more thing");
+}
+
+#[test]
+fn a_long_run_fits_the_context_and_repeats_are_pointed_out() {
+    // One byte to a token is what long numbers can cost, three times what we'd guess.
+    for (token, context) in [(3, 14_000), (1, 40_000)] {
+        let mut replies: Vec<_> = (0..40).map(|_| shell("seq 1 3000")).collect();
+        replies.push(say("ok"));
+        let mut f = Fixture::new(replies);
+        f.model.token = token;
+        f.settings.context = context;
+        f.settings.max_tokens = 2_000;
+        assert_eq!(f.run("the task").state, EndState::Done);
+        let asked = f.model.asked.lock().unwrap();
+        let most = asked.iter().map(|m| f.model.tokens(m)).max().unwrap() as u64;
+        assert!(most <= context - 2_000, "{most} tokens in {context}");
+        assert!(most > context / 3, "it threw away far too much: {most} in {context}");
+        assert!(asked.iter().all(|m| m.iter().any(|m| m.text() == "the task")), "it must never forget what it's doing");
+        assert!(asked.iter().flatten().any(|m| m.text().contains("exactly this 4 times")));
+    }
+}
+
+#[test]
+fn a_conversation_the_server_finds_too_long_is_shortened() {
+    let too_long = || Err(Error::Refused("maximum context length is 9000 tokens".into()));
+    let mut replies: Vec<_> = (0..12).map(|_| shell("seq 1 3000")).collect();
+    replies.extend([too_long(), say("ok")]);
+    let f = Fixture::new(replies);
+    assert_eq!(f.run("the task").state, EndState::Done);
+    let asked = f.model.asked.lock().unwrap();
+    let sizes: Vec<_> = asked.iter().rev().take(2).map(|m| f.model.tokens(m)).collect();
+    assert!(sizes[0] < sizes[1] * 2 / 3, "{sizes:?}");
+    assert!(asked.last().unwrap().iter().any(|m| m.text() == "the task"));
+    let f = Fixture::new(vec![too_long()]);
+    assert_eq!(f.run("nothing to drop").state, EndState::Error);
+}
+
+#[test]
+fn an_image_is_seen_once_and_never_saved() {
+    let mut f = Fixture::new(vec![call("view_image", json::json!({"path": "a.png"})), shell("true"), say("a cat")]);
+    f.settings.vision = true;
+    fs::write(f.file("a.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+    f.run("look");
+    let images = |m: &Vec<Message>| m.iter().filter(|m| matches!(m.content, Content::Parts(_))).count();
+    assert_eq!(f.model.asked.lock().unwrap().iter().map(images).collect::<Vec<_>>(), [0, 1, 0]);
+    assert_eq!(images(&f.saved.lock().unwrap()), 0);
+}

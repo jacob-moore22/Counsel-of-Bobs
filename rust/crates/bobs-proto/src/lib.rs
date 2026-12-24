@@ -1,0 +1,595 @@
+//! Shared types: ids, events and commands. No I/O.
+//!
+//! Everything an agent does is an [`Event`]. The daemon stores and broadcasts them; chats, the activity window and job
+//! status are all views of that stream. Clients talk to the daemon with one [`Request`] per connection, as a line of
+//! JSON, and read [`Reply`] lines back.
+
+mod jobs;
+mod memory;
+mod roles;
+mod secret;
+mod stop;
+mod text;
+
+pub use jobs::{Job, JobId, JobState, Step, StepKind, StepState};
+pub use memory::{MemoryChange, MemoryEntry, MemoryKind};
+pub use roles::{Role, Seat};
+pub use secret::has_secret;
+pub use serde;
+pub use serde_json as json;
+pub use stop::{Hook, Stop};
+pub use text::printable;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Goes up when a client and a daemon can no longer understand each other. `Status` with its `protocol`, `build` and
+/// `running`, and `Shutdown`, have to stay as they are, because that's how a new version replaces an old one.
+pub const PROTOCOL: u32 = 7;
+
+/// The chat with all cards of a project at once. No card can have this name.
+pub const EVERYONE: &str = "everyone";
+
+/// 1-32 lowercase letters, digits, `-` or `_`, starting with a letter. Safe as a file name.
+pub fn valid_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// One run of an agent. Numbers count up within a project.
+pub type RunId = u64;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Counts up within a project, so a client can ask for "everything after this one".
+    pub seq: u64,
+    /// Milliseconds since 1970.
+    pub time: u64,
+    pub run: RunId,
+    pub agent: String,
+    /// It belongs to the Everyone chat instead of the agent's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub everyone: bool,
+    /// It belongs to a job, and to no chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobId>,
+    #[serde(flatten)]
+    pub what: What,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum What {
+    /// What the owner asked. The first one starts a run; later ones arrive while it works.
+    Asked {
+        text: String,
+        /// The same message went to several cards, and this isn't the first of them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeat: bool,
+        /// Another agent said this and not the owner: the lead handing out work, or the report on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// A piece of the agent's answer.
+    Text {
+        text: String,
+    },
+    /// A piece of its thinking. Shown live and never stored.
+    Thinking {
+        text: String,
+    },
+    ToolStarted {
+        call: String,
+        name: String,
+        detail: String,
+    },
+    ToolOutput {
+        call: String,
+        text: String,
+    },
+    ToolEnded {
+        call: String,
+        ok: bool,
+    },
+    /// One answer from the model is complete.
+    Usage {
+        prompt: u64,
+        completion: u64,
+        millis: u64,
+    },
+    /// Something the owner should know that isn't from the agent, such as a retry.
+    Note {
+        text: String,
+    },
+    Ended {
+        state: EndState,
+        text: String,
+    },
+    /// The owner cleared this chat. It isn't part of a run, and what came before stays in the file.
+    Cleared,
+}
+
+impl What {
+    pub fn is_stored(&self) -> bool {
+        !matches!(self, What::Thinking { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndState {
+    Done,
+    /// It needs an answer from the owner.
+    Blocked,
+    Stopped,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    pub folder: String,
+    /// Cards that are switched off here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+    /// What each card does here. [`Project::seat`] knows what holds for a card that isn't listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seats: BTreeMap<String, Seat>,
+    /// Skills that agents are told about here: only the ones you chose. [`Project::uses`] also knows about new ones.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// Skills that you switched off here. It matters for one that was made here and waits for you, which is on otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_off: Vec<String>,
+}
+
+/// One agent on the board.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub name: String,
+    /// It leads in projects where nobody was given that role.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
+    #[serde(flatten)]
+    pub kind: CardKind,
+}
+
+/// What a card runs on. Only [`CardKind::ModelServer`] holds anything that could ever be shared with other people:
+/// agents on a subscription get kinds of their own, with nothing to share in them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CardKind {
+    /// A model on the owner's own hardware. Its commands always run in the sandbox.
+    ModelServer(ModelServer),
+    /// Claude Code, on the owner's own plan and with the owner's permissions.
+    ClaudeCode(Subscription),
+    /// Codex, on the owner's own plan. It works in its own sandbox.
+    Codex(Subscription),
+}
+
+impl Card {
+    /// What it runs on, for people.
+    pub fn runs_on(&self) -> String {
+        let with = |name: &str, s: &Subscription| s.model.as_ref().map_or(name.into(), |m| format!("{name}, {m}"));
+        match &self.kind {
+            CardKind::ModelServer(s) => s.model.clone(),
+            CardKind::ClaudeCode(s) => with("Claude Code", s),
+            CardKind::Codex(s) => with("Codex", s),
+        }
+    }
+}
+
+/// A command-line agent that's signed in to the owner's account.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Subscription {
+    /// Without one, the agent's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Where the program is, if it isn't in one of the usual places.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelServer {
+    /// Ends in `/v1`.
+    pub url: String,
+    pub model: String,
+    /// Tokens the server loaded the model with.
+    pub context: u64,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u64,
+}
+
+impl ModelServer {
+    /// Settings for one of the models a server has. With only one, it doesn't need naming.
+    pub fn choose(url: &str, models: &[Offered], model: Option<&str>, context: Option<u64>) -> Result<Self, String> {
+        let names = || models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>().join(", ");
+        let found = match (model, models) {
+            (Some(name), all) => all.iter().find(|m| m.model == name).ok_or(format!("the server only has: {}", names()))?,
+            (None, [only]) => only,
+            (None, []) => return Err("the server has no model loaded".into()),
+            (None, _) => return Err(format!("say which model: {}", names())),
+        };
+        let context = context.or(found.context).ok_or("the server doesn't say how much context the model has, so you have to")?;
+        let max_tokens = default_max_tokens().min(context / 4);
+        Ok(ModelServer { url: url.into(), model: found.model.clone(), context, vision: false, max_tokens })
+    }
+
+    /// A name for its card: `qwen` for `Qwen/qwen3.5-122b`.
+    pub fn short_name(&self) -> String {
+        let last = self.model.rsplit('/').next().unwrap_or_default().to_lowercase();
+        let name: String = last.chars().skip_while(|c| !c.is_ascii_lowercase()).take_while(char::is_ascii_lowercase).take(32).collect();
+        if name.is_empty() { "model".into() } else { name }
+    }
+}
+
+fn default_max_tokens() -> u64 {
+    8000
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    /// Answers with an `Overview`, and another one whenever it changes if `follow`.
+    Overview {
+        #[serde(default)]
+        follow: bool,
+    },
+    AddProject {
+        project: Project,
+        /// Make the folder if it isn't there.
+        #[serde(default)]
+        create: bool,
+    },
+    /// Forget a project. Its folder and its history stay where they are.
+    RemoveProject {
+        project: String,
+    },
+    AddCard {
+        card: Card,
+    },
+    RemoveCard {
+        card: String,
+    },
+    /// Say what a card does in one project. A new lead takes that role from the old one.
+    SetSeat {
+        project: String,
+        card: String,
+        seat: Seat,
+    },
+    /// Switch a card on or off in one project.
+    SwitchCard {
+        project: String,
+        card: String,
+        on: bool,
+    },
+    /// Which models a server has.
+    Models {
+        url: String,
+    },
+    /// Which agents and models this computer has that a card could run on.
+    Discover,
+    /// Look at the shared skills folder again. The overview has what's there.
+    Skills,
+    /// All of a skill: a waiting one by its id, an approved one by its name.
+    Skill {
+        id: String,
+    },
+    /// Skills that could be added: the installed ones, or those in a folder or at a git address.
+    OfferSkills {
+        #[serde(default)]
+        place: Option<String>,
+    },
+    /// Have the skill in a folder wait for approval.
+    AddSkill {
+        path: String,
+    },
+    /// Share a waiting skill with all agents. Only the owner can.
+    ApproveSkill {
+        id: String,
+        version: u64,
+    },
+    RejectSkill {
+        id: String,
+    },
+    RemoveSkill {
+        name: String,
+    },
+    /// Whether agents hear about these skills in this project.
+    SwitchSkills {
+        project: String,
+        names: Vec<String>,
+        on: bool,
+    },
+    /// Where the shared skills folder is, or put it somewhere else.
+    SkillFolder {
+        #[serde(default)]
+        folder: Option<String>,
+    },
+    /// Send a message to a card, or to all of them with [`EVERYONE`]. Answers `Started`, then the runs' events if `follow`.
+    Send {
+        project: String,
+        card: String,
+        text: String,
+        #[serde(default)]
+        fresh: bool,
+        #[serde(default)]
+        follow: bool,
+    },
+    /// Events after `after`, stored ones first, then live; without it only new ones. `recent` asks for the latest so
+    /// many instead. Ends with the run if one is named.
+    Watch {
+        project: String,
+        #[serde(default)]
+        run: Option<RunId>,
+        #[serde(default)]
+        after: Option<u64>,
+        #[serde(default)]
+        recent: Option<usize>,
+    },
+    /// Stop one card, with [`EVERYONE`] what works for that chat, or without a card everything in the project.
+    Stop {
+        project: String,
+        #[serde(default)]
+        card: Option<String>,
+    },
+    /// Have the lead plan this, and the cards do it.
+    StartJob {
+        project: String,
+        text: String,
+    },
+    /// All of a job.
+    Job {
+        project: String,
+        job: JobId,
+    },
+    /// Go on with a job that stopped, failed or asked something.
+    ResumeJob {
+        project: String,
+        job: JobId,
+        #[serde(default)]
+        answer: String,
+    },
+    StopJob {
+        project: String,
+        job: JobId,
+    },
+    /// What the project's agents know, after this change if there is one.
+    Memory {
+        project: String,
+        #[serde(default)]
+        change: Option<MemoryChange>,
+    },
+    /// Start a chat over. The old messages stay in the project's event file.
+    Clear {
+        project: String,
+        card: String,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
+pub enum Reply {
+    Ok,
+    Error {
+        message: String,
+    },
+    Status {
+        protocol: u32,
+        version: String,
+        /// Changes with every build, so a client can tell that the daemon is an old one.
+        build: String,
+        running: Vec<Running>,
+    },
+    Overview(Overview),
+    Models {
+        models: Vec<Offered>,
+    },
+    Found {
+        found: Vec<Found>,
+    },
+    Skill {
+        skill: SkillInfo,
+        files: Vec<SkillFile>,
+    },
+    SkillOffers {
+        offers: Vec<SkillOffer>,
+    },
+    /// It waits under this id, or None if the same one is shared already.
+    SkillAdded {
+        id: Option<String>,
+    },
+    SkillFolder {
+        folder: String,
+    },
+    Started {
+        runs: Vec<Started>,
+    },
+    Job {
+        job: Job,
+    },
+    Memory {
+        entries: Vec<MemoryEntry>,
+    },
+    Event {
+        event: Event,
+    },
+    /// Nothing happened for a while; the connection is fine.
+    Alive,
+}
+
+/// Something on this computer that a card could run on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum Found {
+    ClaudeCode,
+    Codex,
+    Model {
+        url: String,
+        #[serde(flatten)]
+        offered: Offered,
+    },
+}
+
+/// A skill that agents can use, or that waits for the owner's approval.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub licence: Option<String>,
+    /// Its id while it waits. None once it's approved.
+    pub waiting: Option<String>,
+    /// Who made it or where it came from, while it waits.
+    pub from: String,
+    /// Where it was made. It works there already.
+    pub project: Option<String>,
+    /// There's an approved one with this name, which this would replace.
+    pub changes: bool,
+    pub files: usize,
+    pub scripts: usize,
+    pub warnings: Vec<String>,
+    /// Tells one content from another.
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkillFile {
+    pub path: String,
+    pub script: bool,
+    /// Each with `+` if it's new, `-` if it goes, or a space.
+    pub lines: Vec<(char, String)>,
+}
+
+/// A skill that could be added.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SkillOffer {
+    pub path: String,
+    pub name: String,
+    pub description: String,
+    pub licence: Option<String>,
+    pub scripts: usize,
+    /// Its licence seems to forbid passing on copies.
+    pub limited: bool,
+    /// The very same one is shared already.
+    pub have: bool,
+    /// Why it can't be added.
+    pub problem: Option<String>,
+}
+
+/// Everything there is, and what it's doing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Overview {
+    pub projects: Vec<ProjectState>,
+    pub cards: Vec<CardState>,
+    #[serde(default)]
+    pub skills: Vec<SkillInfo>,
+    /// The daemon's process. The agents run under it.
+    #[serde(default)]
+    pub daemon: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectState {
+    pub project: Project,
+    pub running: Vec<Running>,
+    /// Chats where a card waits for the owner's answer.
+    pub blocked: Vec<String>,
+    /// The latest ones, newest first, without the long texts.
+    #[serde(default)]
+    pub jobs: Vec<Job>,
+    /// When something last happened, in milliseconds since 1970. 0 is never.
+    pub last: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CardState {
+    pub card: Card,
+    /// Whether its model server answers, if it has one and it's been checked.
+    pub up: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Running {
+    pub project: String,
+    pub agent: String,
+    pub run: RunId,
+    pub everyone: bool,
+    #[serde(default)]
+    pub job: Option<JobId>,
+    /// It may change the project. Only one at a time can.
+    pub changes: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Started {
+    pub card: String,
+    pub run: RunId,
+    /// The card was already working, and gets the message as soon as it can.
+    pub joined: bool,
+}
+
+/// A model that a server has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Offered {
+    pub model: String,
+    pub context: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_safe_file_names() {
+        for good in ["a", "qwen", "my-app_2"] {
+            assert!(valid_name(good), "{good}");
+        }
+        for bad in ["", "A", "2x", "-x", "a/b", "..", "a.b", "a b", "é", &"a".repeat(33)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn events_survive_a_round_trip_on_one_line() {
+        let all = [
+            What::Asked { text: "two\nlines".into(), repeat: false, by: None },
+            What::ToolStarted { call: "c1".into(), name: "run_shell".into(), detail: "ls".into() },
+            What::Usage { prompt: 1, completion: 2, millis: 3 },
+            What::Ended { state: EndState::Blocked, text: "which color?".into() },
+        ];
+        for what in all {
+            let event = Event { seq: 1, time: 2, run: 3, agent: "qwen".into(), everyone: true, job: None, what };
+            let line = json::to_string(&event).unwrap();
+            assert!(!line.contains('\n'));
+            assert_eq!(json::from_str::<Event>(&line).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn choosing_a_model() {
+        let offered = |model: &str, context| Offered { model: model.into(), context };
+        let one = [offered("Qwen/Qwen3.5-122b", Some(131_072))];
+        let server = ModelServer::choose("http://x/v1", &one, None, None).unwrap();
+        assert_eq!((server.context, server.max_tokens, server.short_name().as_str()), (131_072, 8000, "qwen"));
+        assert_eq!(ModelServer::choose("u", &one, None, Some(4000)).unwrap().max_tokens, 1000);
+        let two = [offered("a", None), offered("b", None)];
+        assert!(ModelServer::choose("u", &two, None, None).unwrap_err().contains("a, b"));
+        assert!(ModelServer::choose("u", &two, Some("b"), None).unwrap_err().contains("context"));
+        assert!(ModelServer::choose("u", &two, Some("c"), None).is_err());
+    }
+
+    #[test]
+    fn cards_are_readable_json() {
+        let text = r#"{"name":"qwen","kind":"model_server","url":"http://127.0.0.1:8001/v1","model":"q","context":131072}"#;
+        let card: Card = json::from_str(text).unwrap();
+        let CardKind::ModelServer(server) = &card.kind else { panic!("{card:?}") };
+        assert_eq!((server.max_tokens, server.vision), (8000, false));
+        assert_eq!(json::from_str::<Card>(&json::to_string(&card).unwrap()).unwrap(), card);
+    }
+}
