@@ -22,6 +22,8 @@ It starts with no cards and knows nothing about your work. What it knows about a
  └───────────────────────────────┘ └────────────────────────────────────────────────────────┘
 ```
 
+**Where it stands (December 2026):** new. The tests cover whole jobs, two people lending each other models, and a machine dropping out mid-job, all with pretend models. A small real model has planned and finished a job. Signed-in Claude Code, Codex and Antigravity cards, and two real computers over Tailscale, still need a first real run, so expect some rough edges there.
+
 ## Set it up
 
 You need Linux with systemd, Python 3.10 or newer, and bubblewrap (the sandbox). Nothing else has to be installed for the board itself.
@@ -94,6 +96,7 @@ Every prompt is saved as `sent.md` in the job's folder, with the model and setti
 | [docs/PACKS.md](docs/PACKS.md) | writing your own job packs, rules and projects |
 | [docs/REMOTE.md](docs/REMOTE.md) | lending models to friends and using theirs |
 | [docs/LATER.md](docs/LATER.md) | decisions and what might change |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | working on it: where things are, tests, pull requests |
 
 ## What goes to GitHub and what doesn't
 
@@ -103,4 +106,4 @@ To update: `git pull`. The watcher restarts itself into the new version once it'
 
 ## Tests
 
-`python3 -m unittest discover tests` runs the whole thing with pretend models, including two people sharing with each other. It takes about ten minutes and needs no accounts, graphics card or Tailscale.
+`python3 -m unittest discover tests` runs the whole thing with pretend models, including two people sharing with each other. It takes about six minutes and needs no accounts, graphics card or Tailscale.
