@@ -1,8 +1,8 @@
-# bobs: the Rust version
+# bobs
 
 A board in your terminal for AI agents that work on your projects: models on your own hardware, Claude Code and Codex. They work side by side, hand work to each other, and you see live what each one does.
 
-It's being built next to the [Python version](../README.md), which keeps working. The two don't share settings, cards or chats, so don't let both work in the same folder.
+It replaces the Python version. If you used that one, [move over](../README.md#if-you-used-the-python-version) first.
 
 - [Install](#install) · [Run](#run) · [What it can do](#what-it-can-do) · [Read this before you use it](#read-this-before-you-use-it) · [Not there yet](#not-there-yet)
 - [docs/USING.md](docs/USING.md): every key, command and setting
@@ -20,7 +20,7 @@ It's being built next to the [Python version](../README.md), which keeps working
 **2. Install it.** The outside libraries are in the repo, so building needs no internet.
 
 ```sh
-git clone -b rust https://github.com/jacob-moore22/Counsel-of-Bobs.git
+git clone https://github.com/jacob-moore22/Counsel-of-Bobs.git
 cd Counsel-of-Bobs/rust
 ./install.sh
 ```
@@ -54,7 +54,7 @@ bobs
 
 The first card you add is the lead. `q` closes the board and the work goes on; `bobs shutdown` stops everything.
 
-**From the Python version:** `bobs import` brings over cards, roles, lessons and history. It asks about each and [changes nothing there](docs/USING.md#coming-from-the-python-version).
+**From the Python version:** `bobs import FOLDER` brings over projects, cards, roles, lessons and history. It asks about each and [changes nothing there](docs/USING.md#coming-from-the-python-version).
 
 **To update:** `git pull`, then `./install.sh`. The next `bobs` replaces the old background program once it's idle.
 
@@ -94,7 +94,7 @@ What each kind of agent can reach:
 
 ## Not there yet
 
-- Sharing models with other people. The Python version can.
+- Sharing models with other people.
 - Model servers and paid APIs that need a key or `https://`.
 - Antigravity and other command-line agents.
 - Linux only, because of the sandbox.

@@ -189,7 +189,7 @@ bobs project add ~/code/shop --skills coding,code-review
 
 ## Coming from the Python version
 
-Run `bobs import` in a project's folder. It finds the Python version through its `agents` command; otherwise give its folder: `bobs import ~/code/Counsel-of-Bobs`. It only reads there, and asks before it takes anything:
+In a project's folder, run `bobs import` with the folder of your Python copy, such as `bobs import ~/code/Counsel-of-Bobs`. While its `agents` command is still installed, `bobs import` alone finds it. It only reads there, and asks before it takes anything:
 
 | | |
 |---|---|
@@ -202,7 +202,7 @@ Run `bobs import` in a project's folder. It finds the Python version through its
 
 Your own job packs and `my-rules.md` don't come over. Ask an agent to make a skill out of them.
 
-You can run it again, for example to give another project other lessons. Both versions can stay installed; don't let them work in the same folder at once.
+You can run it again, for example to give another project other lessons. If both versions are installed, don't let them work in the same folder at once.
 
 ## Commands
 

@@ -1,18 +1,13 @@
 # Decisions, and what might change
 
-> For the Python version. What the Rust version can't do yet is in [its README](../rust/README.md#not-there-yet).
+**Sharing models with other people comes next.** Each member's computer has its own key, and a signed list of members says who may take part. Only models on your own hardware can be shared, never a subscription or a paid API. Another member's model will work like your own: it says what to do, and your computer does it, in the sandbox. Its owner can see everything it's sent, so projects will start as private.
 
-**Tailscale for now, NetBird if this becomes a business.** Tailscale's free plan is for non-commercial use. If any of this is used for paid work between people, move to [NetBird](https://netbird.io) (open source, and you can host all of it) or a paid Tailscale plan. Nothing in the code depends on Tailscale except `address()` in `core/door.py`, which looks up this computer's name. An invite works with any address: `agents invite sam --address my-pc.example`.
+**Tailscale first, NetBird if this becomes a business.** Tailscale's free plan is for non-commercial use. If any of this is used for paid work between people, move to [NetBird](https://netbird.io) (open source, and you can host all of it) or a paid Tailscale plan.
 
-With NetBird everyone joins one network instead of sharing single machines, so its access rules must allow only the model's port between people.
+**Whole steps are shared out, not pieces of a model.** Splitting one model over several computers is possible, but it's slower than a machine that can hold the model, and much slower over the internet.
 
-**Whole steps are shared out, not pieces of a model.** Splitting one model over several computers is possible, but it's slower than a machine that can hold the model, and much slower over the internet. It only makes sense for a model that fits on none of the machines, over a network cable.
+**The lead only writes a plan.** bobs checks it and runs it. That's what lets any model lead a job.
 
-**The lead only writes a plan.** The engine checks it and runs it. That's what lets any model lead, and it keeps a lead from doing anything the engine doesn't allow.
+**Few outside libraries.** Those there are come with the repo, so building works offline.
 
-**Not done yet**
-
-- Only Linux. The sandbox and the background service would need a different version for macOS and Windows.
-- Claude Code cards aren't in the sandbox.
-- If the lead runs out of usage, new requests wait until it's back, or until you give another card the role.
-- A job can't be started on a schedule.
+What's missing today is in the [Rust README](../rust/README.md#not-there-yet).
