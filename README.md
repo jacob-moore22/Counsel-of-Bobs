@@ -1,5 +1,9 @@
 # Counsel of Bobs
 
+> **This branch has two versions.** The new one is written in Rust and lives in [`rust/`](rust/): projects, live activity, and roles with priorities, for your own models, Claude Code and Codex. **[Install and run it](rust/README.md#install)** · [How to use it](rust/docs/USING.md)
+>
+> The rest of this page is about the Python version, which still does more in some areas: planned jobs, job packs and lending models to friends. The two keep their settings apart. Don't let both work in the same folder.
+
 A board in your terminal for a team of AI agents, on your own computer. You add the agents you want as **cards**: a local model, Claude Code, Codex, Antigravity, an API, or any other command-line agent. One card leads: you tell it what you want, and it plans the job, hands out the steps and has the result checked.
 
 Friends who run their own copy can lend each other their local models over Tailscale. Those machines show up as one **Remote** card. Subscriptions and accounts are never shared.

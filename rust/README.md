@@ -1,48 +1,108 @@
 # bobs: the Rust version
 
-Being built next to the Python board, which keeps working until this one replaces it.
+A board in your terminal for AI agents that work on your projects: models on your own hardware, Claude Code and Codex. They work side by side, hand work to each other, and you see live what each one does.
 
-- `./check.sh` runs everything CI runs: formatting, lints and tests. It works offline, because outside libraries are in `vendor/`.
-- Each crate in `crates/` has one job. What it may depend on is listed in `crates/bobs/tests/architecture.rs`, and a test enforces it.
-- Outside libraries are `serde`, `serde_json`, `libc`, `ed25519-dalek` and `sha2`, plus what those need. Adding another is a decision for the owner.
+It's being built next to the [Python version](../README.md), which keeps working. The two don't share settings, cards or chats, so don't let both work in the same folder.
 
-## Try it
+- [Install](#install) · [Run](#run) · [What it can do](#what-it-can-do) · [Read this before you use it](#read-this-before-you-use-it) · [Not there yet](#not-there-yet)
+- [docs/USING.md](docs/USING.md): every key, command and setting
 
-You need Linux, Rust and bubblewrap. For Claude Code or Codex, install them and sign in first.
+## Install
+
+**1. What you need.** Linux, git, a C linker, bubblewrap (the sandbox) and Rust 1.91 or newer.
+
+| | |
+|---|---|
+| Fedora | `sudo dnf install git gcc bubblewrap` |
+| Debian, Ubuntu | `sudo apt install git build-essential bubblewrap` |
+| Rust | from [rustup.rs](https://rustup.rs), then open a new terminal |
+
+**2. Build it.** The outside libraries are in the repo, so building needs no internet.
 
 ```sh
-cargo build --release --offline        # makes target/release/bobs
-bobs                                   # opens the board
+git clone -b rust https://github.com/jacob-moore22/Counsel-of-Bobs.git
+cd Counsel-of-Bobs/rust
+cargo build --release
 ```
 
-In the list of projects, choose "Open an existing folder" (or press `a`) to find a folder you have, or type or paste its path after `/`. `n` makes a new one. A new project then shows what this computer can offer: Claude Code and Codex if they're installed, and the models of any server running on a usual port (vLLM, LM Studio, Ollama, llama.cpp). Enter adds one. For another server, choose the last row and type or paste its address. `a` on the board opens that list again.
+**3. Make `bobs` work from any folder** (once; it stays right after later builds):
 
-Paste with Ctrl+V, Ctrl+Shift+V, or a right or middle click. To copy text out of the board, hold Shift while you select it. The bottom line lists the other keys. `p` shows what every agent is doing, live.
+```sh
+mkdir -p ~/.local/bin
+ln -s "$PWD/target/release/bobs" ~/.local/bin/bobs
+```
 
-- **A card's own chat** gives that agent something to do.
-- **Everyone** asks all cards at once, and they answer at the same time. The lead does the work you ask for or hands it out; the others only look.
-- **Roles** say what a card does in a project. `e` changes them. There's one lead; the others can be worker, researcher and reviewer in any mix. When the lead hands out work for a role, the free card with the lowest priority number gets it, and the next one takes over if it fails. Only workers may change files, and nobody reviews their own work if someone else can.
-- **One agent changes a project at a time.** Another one you write to meanwhile can look and answer, and says so.
-- Closing the board stops nothing. `x` stops the selected card.
+If `bobs` isn't found after that, add `~/.local/bin` to your `PATH`. Without the link, use `./target/release/bobs` from the `rust` folder.
 
-Everything works from the command line too, such as `bobs send qwen "Fix the failing test"`. `bobs help` lists it all, and `bobs doctor` checks your setup.
+**4. Check it.** `bobs doctor` tests the sandbox and every card you've added.
 
-## How it works
+**5. Have at least one agent.** Any mix will do:
 
-- A background program, the daemon, owns all state. It starts by itself, and the board talks to it over a Unix socket only you can open. After you build a new version, it's replaced as soon as it's idle.
-- Everything an agent does is an event. Events are stored in `~/.local/share/bobs/projects/NAME/events.jsonl` and sent to whoever is watching.
-- Settings are in `~/.config/bobs/`. `BOBS_HOME` moves settings and data into one folder, which is how the tests stay apart from the real thing.
+| Agent | Needs |
+|---|---|
+| A model of your own | A running server that speaks the OpenAI format over `http://`, such as vLLM, LM Studio, Ollama or llama.cpp, with a model that can call tools. No key: servers that ask for one don't work yet |
+| Claude Code | `claude` installed and signed in |
+| Codex | `codex` installed and signed in. The one inside the ChatGPT desktop app is found too |
+
+On Ubuntu, the sandbox may not start, because Ubuntu limits what bubblewrap needs (`doctor` then says it can't start). Our automatic checks turn that limit off with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. It's a protection for your whole computer, so decide for yourself whether you want that.
+
+## Run
+
+```sh
+bobs
+```
+
+1. Choose **Open an existing folder** and find your project, or **Make a new folder**. A project you have in git is best, because then you can undo anything.
+2. The board shows the agents and models it found on this computer. Press Enter on each one you want, then Esc. For another server, choose the last row and type or paste its address.
+3. Pick a card with the arrow keys, press Enter and write to it. `p` shows live what everyone is doing.
+
+The first card you add is the lead. `q` closes the board and the work goes on; `bobs shutdown` stops everything.
+
+**To update:** `git pull`, then `cargo build --release`. The next `bobs` replaces the old background program once it's idle.
+
+**To remove it:** `bobs shutdown`, then delete `~/.local/bin/bobs`, `~/.config/bobs` (settings), `~/.local/share/bobs` (chats and history) and this folder. Your projects stay as they are.
+
+## What it can do
+
+- **Projects.** Each folder you add has its own chats, history, roles and list of switched-on cards. Several can work at once.
+- **A chat with each card**, which it remembers until you clear it.
+- **The Everyone chat.** All cards answer at the same time. The lead does what you ask for, or hands it out.
+- **Roles and priority**, for each project (`e`). There's one lead. The others can be worker, researcher and reviewer in any mix.
+- **Handing out work.** The lead gives work to a role, and the free card with the lowest priority number gets it. If that card fails, the next one takes over. Nobody reviews their own work if someone else can.
+- **Live activity** (`p`). What each agent is doing, its commands and their output as they run, and tokens per second.
+- **Safe side by side.** Only one agent changes a project at a time. Others can look and answer meanwhile.
+- **A sandbox for your own models.** They can change the project and nothing else.
+- **Work goes on without the board**, and the history survives a crash.
+- **All of it from the command line** too: `bobs send qwen "Fix the failing test"`.
+
+## Read this before you use it
 
 What each kind of agent can reach:
 
 | Agent | Can change | Can read |
 |---|---|---|
-| A model server | its project | its project (`.env` files too) and installed programs, not the rest of your home folder. It has internet |
+| Your own model | its project | its project, `.env` files too, and installed programs. Not the rest of your home folder. It has internet |
 | Codex | its project, in Codex's own sandbox | what Codex allows |
-| Claude Code | whatever you can: it isn't in a sandbox | whatever you can |
+| Claude Code | **whatever you can: it isn't in a sandbox** | whatever you can |
 
-Git hooks and settings are protected from model servers in repos that exist when a run starts. You get a note if a run makes a new repo.
+- Agents run commands and change files without asking first.
+- Claude Code and Codex use your own accounts, and send what they work on to those companies. Your own models don't.
+- Git hooks and settings are protected from your own models in repos that exist when a run starts. You get a note if a run makes a new repo.
 
 ## Not there yet
 
-Plans with several steps, reviews, project memory, importing from the Python version, and sharing models with other people.
+- Plans with several steps that the board keeps track of, and job packs. The lead can hand out work, but it decides how by itself.
+- Project memory shared by all agents.
+- Importing cards and chats from the Python version.
+- Sharing models with other people.
+- Model servers that need a key or `https://`.
+- Linux only, because of the sandbox.
+
+Codex sends whole messages, so its text doesn't appear word by word. Claude Code shows a command's output when the command ends.
+
+## Working on it
+
+- `./check.sh` runs what the automatic checks on GitHub run: formatting, lints and tests, with pretend models. It works offline and needs no accounts.
+- Each crate in `crates/` has one job. What it may depend on is listed in `crates/bobs/tests/architecture.rs`, and a test enforces it.
+- Outside libraries are `serde`, `serde_json`, `libc`, `ed25519-dalek` and `sha2`, plus what those need, all in `vendor/`. Adding another is a decision for the owner.
+- A background program, the daemon, owns all state. The board and the commands talk to it over a Unix socket that only you can open. Everything an agent does is an event, which is stored and sent to whoever is watching.
