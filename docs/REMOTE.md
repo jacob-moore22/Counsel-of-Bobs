@@ -1,5 +1,7 @@
 # Lending models to friends, and using theirs
 
+> For the Python version. The Rust version can't do this yet.
+
 Each of you runs your own copy, with your own cards, chats, jobs and subscriptions. You lend each other one thing: the local model on your graphics card. A friend's machine appears on your **Remote** card, and yours on theirs.
 
 ## What travels and what doesn't

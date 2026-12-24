@@ -1,5 +1,7 @@
 # Job packs, rules and projects
 
+> For the Python version. The Rust version has [skills](../rust/docs/USING.md#skills) instead of packs, and a [memory](../rust/docs/USING.md#memory) for each project instead of lessons and `NOTES.md`.
+
 ## Packs
 
 A pack is a folder that holds everything the team should know about one kind of work. These come with it: general, coding, code-review, book, research.

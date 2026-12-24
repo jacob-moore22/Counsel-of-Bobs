@@ -2,7 +2,7 @@
 
 use crate::client::{Client, Replies};
 use crate::show::Show;
-use crate::{daemon, doctor, jobs, skills};
+use crate::{about, daemon, doctor, import, jobs, service, skills};
 use bobs_proto::{
     Card, CardKind, EndState, ModelServer, Overview, Project, ProjectState, Reply, Request, Role, Seat, Subscription, What, printable,
 };
@@ -58,6 +58,10 @@ bobs - AI agents that work on your projects
        [--project P]
   bobs stop [CARD] [--project P]     stop a card, or everything in the project
   bobs status                        what's working now
+  bobs about [TEXT...]               what all agents are told about you; --clear removes it
+  bobs service [on|off]              start bobs when you log in, or not
+  bobs import [FOLDER]               bring cards, roles, lessons and history over from the Python version
+       [--project P]
   bobs doctor                        check that everything works
   bobs shutdown                      stop everything, and the daemon
 
@@ -74,6 +78,11 @@ pub fn run(arguments: &[String]) -> Done {
         ("--version" | "version", _) => println!("bobs {}", env!("CARGO_PKG_VERSION")),
         ("daemon", None) => daemon::run(&paths)?,
         ("doctor", None) => return Ok(if doctor::run(&paths)? { ExitCode::SUCCESS } else { ExitCode::FAILURE }),
+        ("about", _) => about::run(&paths, rest)?,
+        ("service", None) => service::show(),
+        ("service", Some("on")) => service::on(&paths)?,
+        ("service", Some("off")) => service::off()?,
+        ("import", _) => import::run(paths, rest)?,
         ("project", Some("add")) => add_project(paths, &rest[1..])?,
         ("project", Some("remove")) => simple(paths, &rest[1..], |project| Request::RemoveProject { project })?,
         ("card", Some("add")) => add_card(paths, &rest[1..])?,

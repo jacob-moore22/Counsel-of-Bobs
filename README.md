@@ -1,8 +1,8 @@
 # Counsel of Bobs
 
-> **This branch has two versions.** The new one is written in Rust and lives in [`rust/`](rust/): projects, live activity, and roles with priorities, for your own models, Claude Code and Codex. **[Install and run it](rust/README.md#install)** · [How to use it](rust/docs/USING.md)
+> **This branch has two versions.** The new one is written in Rust and lives in [`rust/`](rust/): projects with their own memory, planned and reviewed jobs, shared skills and live activity, for your own models, Claude Code and Codex. **[Install and run it](rust/README.md#install)** · [How to use it](rust/docs/USING.md) · [Move over from Python](rust/docs/USING.md#coming-from-the-python-version)
 >
-> The rest of this page is about the Python version, which still does more in some areas: planned jobs, job packs and lending models to friends. The two keep their settings apart. Don't let both work in the same folder.
+> The rest of this page, and everything in [`docs/`](docs/), is about the Python version. Only that one can lend models to friends, use Antigravity, APIs that need a key and other command-line agents, and has job packs (the Rust version has skills instead). The two keep their settings apart and can both stay installed. Don't let both work in the same folder.
 
 A board in your terminal for a team of AI agents, on your own computer. You add the agents you want as **cards**: a local model, Claude Code, Codex, Antigravity, an API, or any other command-line agent. One card leads: you tell it what you want, and it plans the job, hands out the steps and has the result checked.
 

@@ -1,5 +1,7 @@
 # Working on it
 
+> This page is about the Python version. For the Rust version, see [Working on it](rust/README.md#working-on-it) in its README.
+
 1. Accept the invite, then get your copy:
    ```
    git clone https://github.com/wortheydaniel/Counsel-of-Bobs.git

@@ -1,5 +1,7 @@
 # Cards
 
+> For the Python version. The Rust version's cards and roles are in [its own guide](../rust/docs/USING.md#cards).
+
 A card is one agent on the board: a name, what it runs on, and its roles. Add one with **a** on the board or `agents add`. Each is a small file in `cards/`.
 
 ## Roles

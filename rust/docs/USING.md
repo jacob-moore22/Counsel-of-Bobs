@@ -121,7 +121,7 @@ Enter on a job shows its steps. Up/Down selects one, and below it you see what i
 | a card fails | the next card takes over, and is told to look at what's there first |
 | all cards fail | it waits for you. `r` tries them all again |
 | you press `x` | it stops. The changes so far stay. `r` goes on with it |
-| bobs crashes or the computer restarts | it goes on the next time bobs starts. The step that was cut off starts again; steps that were done don't. After three times in the same step it waits for you |
+| bobs crashes or the computer restarts | it goes on the next time bobs starts, which can be [by itself](#starting-by-itself). The step that was cut off starts again; steps that were done don't. After three times in the same step it waits for you |
 | you use `bobs shutdown` | it stops, and `r` goes on with it |
 
 Jobs don't use the chats: agents don't see your chats in a job, nor the job in a chat. Put what they need in the job itself. You can go on chatting while a job runs, but only one agent changes the project at a time. Jobs don't commit anything to git unless you ask for that.
@@ -175,6 +175,35 @@ bobs skill off book --project shop
 bobs project add ~/code/shop --skills coding,code-review
 ```
 
+## About you
+
+`bobs about "I'm Sam. Keep answers short."` tells all your agents something about you, in every project. `bobs about` shows it and `bobs about --clear` removes it. Claude Code and Codex get it too, so it also goes to Anthropic and OpenAI.
+
+## Starting by itself
+
+`bobs service on` has your system start bobs when you log in, and again if it crashes. Jobs that were cut off then go on without you. `bobs service off` stops that, and `bobs service` says which it is. It needs systemd, which most Linux systems have.
+
+- After `bobs shutdown`, it stays off until you use bobs or log in again.
+- It uses the `PATH` you had when you turned it on. If you install a program somewhere new and the agents can't find it, run `bobs service on` again.
+- To have it start with the computer, before you log in: `loginctl enable-linger`.
+
+## Coming from the Python version
+
+Run `bobs import` in a project's folder. It finds the Python version through its `agents` command; otherwise give its folder: `bobs import ~/code/Counsel-of-Bobs`. It only reads there, and asks before it takes anything:
+
+| | |
+|---|---|
+| Projects | those that aren't in your list yet |
+| Cards | those you don't have yet. Not the ones that need a key or `https://`, or reach a model through Claude Code; it says what to do instead |
+| Roles and priorities | for this project |
+| Your name and "about you" | for [all agents](#about-you) |
+| Lessons | you choose which become part of this project's [memory](#memory) |
+| Chats and jobs | copied to `~/.local/share/bobs/from-python/`, for you to read. Agents start afresh |
+
+Your own job packs and `my-rules.md` don't come over. Ask an agent to make a skill out of them.
+
+You can run it again, for example to give another project other lessons. Both versions can stay installed; don't let them work in the same folder at once.
+
 ## Commands
 
 `bobs help` lists them. Without `--project`, they use the project whose folder you're in.
@@ -201,11 +230,13 @@ bobs shutdown
 
 A run of one agent ends after 2 hours. For your own models, one command can take up to 10 minutes and a run up to 250 steps.
 
+A job's plan has at most 12 steps. A memory note, and what you say about yourself, can be up to 1,000 characters.
+
 ## Where things are
 
 | | |
 |---|---|
-| `~/.config/bobs/` | cards and projects |
+| `~/.config/bobs/` | cards, projects and what you said about yourself |
 | `~/.local/share/bobs/projects/NAME/events.jsonl` | everything that happened in a project |
 | `~/.local/share/bobs/projects/NAME/jobs/` | its jobs |
 | `.bobs/memory/` in a project | what its agents know |
@@ -219,9 +250,10 @@ In your projects, only the memory is stored, and in this repo only the shared sk
 
 | | |
 |---|---|
-| `bobs: command not found` | use `./target/release/bobs` in the `rust` folder, or make the link from the [install steps](../README.md#install) |
+| `bobs: command not found` | use `./target/release/bobs` in the `rust` folder, or run `./install.sh` there: see the [install steps](../README.md#install) |
 | A model server isn't found | is it running, on one of the ports above, over `http://` and without a key? Otherwise type its address |
 | "claude isn't installed", but it is | add it with `--program` and the full path |
 | Claude Code or Codex fails | run `claude` or `codex` by itself once and sign in |
 | "The sandbox can't start" | `bobs doctor` says why. On Ubuntu, see the [install steps](../README.md#install) |
+| Agents fail in a project that's been moved or deleted | `bobs doctor` finds it. Take it off the list with `r`, and add it again from its new place |
 | An older version is still working | wait until it's done, or `bobs shutdown` |

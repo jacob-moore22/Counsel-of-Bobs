@@ -2,11 +2,12 @@
 
 use bobs_agents::find;
 use bobs_models::OpenAiServer;
-use bobs_proto::{Card, CardKind, ModelServer, Subscription};
+use bobs_proto::{Card, CardKind, ModelServer, Project, Subscription, printable};
 use bobs_sandbox::selftest;
 use bobs_store::{Paths, read_json};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
 
 /// Prints what it finds. True if all is well.
 pub fn run(paths: &Paths) -> Result<bool, String> {
@@ -44,7 +45,24 @@ pub fn run(paths: &Paths) -> Result<bool, String> {
         good &= state.is_ok();
         println!("{}: {}", card.name, state.err().unwrap_or_else(|| "ok".into()));
     }
+    let projects: Vec<Project> = read_json(&paths.projects()).map_err(|e| e.to_string())?.unwrap_or_default();
+    for p in projects.iter().filter(|p| !Path::new(&p.folder).is_dir()) {
+        good = false;
+        println!("project {}: {} is gone. `bobs project remove {}` takes it off the list", p.name, printable(&p.folder), p.name);
+    }
+    if python_runs() {
+        println!("note: the Python version is running too. That's fine, as long as they don't work in the same folder");
+    }
     Ok(good)
+}
+
+/// Whether the Python version's watcher is there.
+fn python_runs() -> bool {
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|e| fs::read(e.path().join("cmdline")).ok()).any(|line| {
+        let words: Vec<_> = line.split(|b| *b == 0).filter(|w| !w.is_empty()).collect();
+        words.len() == 3 && words[1].ends_with(b"/agents.py") && words[2] == b"watch"
+    })
 }
 
 fn check(server: &ModelServer) -> Result<(), String> {

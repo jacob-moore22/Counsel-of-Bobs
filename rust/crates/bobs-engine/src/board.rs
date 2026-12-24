@@ -585,7 +585,7 @@ pub fn start(
     let run = open.log.next_run();
     let turn = Turn {
         mark: mark(&home.paths, &open.project.name, run),
-        about: about + &memory + &prompt::skills(&usable, &home.skills.approved(), new_skills.as_deref()),
+        about: about + &prompt::owner(&home.paths) + &memory + &prompt::skills(&usable, &home.skills.approved(), new_skills.as_deref()),
         ask: message.ask + &if named.is_empty() && (!everyone || lead) && picks { prompt::remind(&usable) } else { named },
         changes,
         skills: Some(home.skills.approved()),

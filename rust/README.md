@@ -17,26 +17,21 @@ It's being built next to the [Python version](../README.md), which keeps working
 | Debian, Ubuntu | `sudo apt install git build-essential bubblewrap` |
 | Rust | from [rustup.rs](https://rustup.rs), then open a new terminal |
 
-**2. Build it.** The outside libraries are in the repo, so building needs no internet.
+**2. Install it.** The outside libraries are in the repo, so building needs no internet.
 
 ```sh
 git clone -b rust https://github.com/jacob-moore22/Counsel-of-Bobs.git
 cd Counsel-of-Bobs/rust
-cargo build --release
+./install.sh
 ```
 
-**3. Make `bobs` work from any folder** (once; it stays right after later builds):
+This builds bobs, makes the `bobs` command work from any folder, and asks if bobs should start when you log in. If you say yes, a job that was cut off by a crash or a restart goes on by itself. `bobs service off` turns that off again.
 
-```sh
-mkdir -p ~/.local/bin
-ln -s "$PWD/target/release/bobs" ~/.local/bin/bobs
-```
+If `bobs` isn't found after that, the installer says what to add to your `PATH`. To do it by hand instead, run `cargo build --release` and use `./target/release/bobs`.
 
-If `bobs` isn't found after that, add `~/.local/bin` to your `PATH`. Without the link, use `./target/release/bobs` from the `rust` folder.
+**3. Check it.** `bobs doctor` tests the sandbox and every card you've added, and finds projects whose folder is gone.
 
-**4. Check it.** `bobs doctor` tests the sandbox and every card you've added.
-
-**5. Have at least one agent.** Any mix will do:
+**4. Have at least one agent.** Any mix will do:
 
 | Agent | Needs |
 |---|---|
@@ -59,9 +54,11 @@ bobs
 
 The first card you add is the lead. `q` closes the board and the work goes on; `bobs shutdown` stops everything.
 
-**To update:** `git pull`, then `cargo build --release`. The next `bobs` replaces the old background program once it's idle.
+**From the Python version:** `bobs import` brings over cards, roles, lessons and history. It asks about each and [changes nothing there](docs/USING.md#coming-from-the-python-version).
 
-**To remove it:** `bobs shutdown`, then delete `~/.local/bin/bobs`, `~/.config/bobs` (settings), `~/.local/share/bobs` (chats and history) and this folder. Your projects stay as they are.
+**To update:** `git pull`, then `./install.sh`. The next `bobs` replaces the old background program once it's idle.
+
+**To remove it:** `./install.sh --remove`, then delete what you don't want to keep: `~/.config/bobs` (settings), `~/.local/share/bobs` (chats and history) and this folder. Your projects stay as they are.
 
 ## What it can do
 
@@ -97,9 +94,9 @@ What each kind of agent can reach:
 
 ## Not there yet
 
-- Importing cards and chats from the Python version.
-- Sharing models with other people.
-- Model servers that need a key or `https://`.
+- Sharing models with other people. The Python version can.
+- Model servers and paid APIs that need a key or `https://`.
+- Antigravity and other command-line agents.
 - Linux only, because of the sandbox.
 
 Codex sends whole messages, so its text doesn't appear word by word. Claude Code shows a command's output when the command ends.
@@ -107,6 +104,23 @@ Codex sends whole messages, so its text doesn't appear word by word. Claude Code
 ## Working on it
 
 - `./check.sh` runs what the automatic checks on GitHub run: formatting, lints and tests, with pretend models. It works offline and needs no accounts.
-- Each crate in `crates/` has one job. What it may depend on is listed in `crates/bobs/tests/architecture.rs`, and a test enforces it.
+- Each crate in `crates/` has one job, listed below. What it may depend on is in `crates/bobs/tests/architecture.rs`, and a test enforces it.
 - Outside libraries are `serde`, `serde_json`, `libc`, `ed25519-dalek` and `sha2`, plus what those need, all in `vendor/`. Adding another is a decision for the owner.
 - A background program, the daemon, owns all state. The board and the commands talk to it over a Unix socket that only you can open. Everything an agent does is an event, which is stored and sent to whoever is watching.
+
+| Crate | Its job |
+|---|---|
+| `bobs` | the program: commands, the daemon's socket, `doctor`, `service` and `import` |
+| `bobs-tui` | the board. It only talks to the daemon |
+| `bobs-engine` | projects, cards, chats, jobs, handing out work, and the prompts |
+| `bobs-agents` | runs the agents: our own loop for model servers, Claude Code and Codex |
+| `bobs-models` | streams answers from model servers |
+| `bobs-http` | a small HTTP client and server |
+| `bobs-sandbox` | runs commands in bubblewrap |
+| `bobs-memory` | a project's memory |
+| `bobs-skills` | the shared skills, and approving them |
+| `bobs-store` | the files that everything is kept in |
+| `bobs-proto` | the types that the others share |
+| `bobs-ledger`, `bobs-net` | still empty: they're for sharing models with other people |
+
+Update [docs/USING.md](docs/USING.md) when you change a key, a command or a setting, and `bobs help` in `crates/bobs/src/commands.rs`.

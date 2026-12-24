@@ -43,6 +43,11 @@ impl Paths {
         self.config.join("projects.json")
     }
 
+    /// What all agents are told about their owner.
+    pub fn about_you(&self) -> PathBuf {
+        self.config.join("about-you.md")
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.run.join("daemon.sock")
     }

@@ -5,6 +5,7 @@ use crate::place::Said;
 use bobs_memory::{Memory, relevant};
 use bobs_proto::{MemoryEntry, Project, Role, StepKind, printable};
 use bobs_skills::Usable;
+use bobs_store::Paths;
 use std::path::Path;
 
 /// Room for what was said in the Everyone chat, in bytes.
@@ -75,6 +76,13 @@ pub fn about_step(name: &str, project: &Project, kind: StepKind, changes: bool) 
         out += " You can look at the project, but not change anything in it.";
     }
     out
+}
+
+/// What the owner wants all agents to know about them.
+pub fn owner(paths: &Paths) -> String {
+    let text = std::fs::read_to_string(paths.about_you()).unwrap_or_default();
+    let text = printable(&text).trim().chars().take(2_000).collect::<String>();
+    if text.is_empty() { text } else { format!("\n\nAbout your owner:\n{text}") }
 }
 
 /// Room for the notes that go with a message, in bytes.

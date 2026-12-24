@@ -1,6 +1,6 @@
 //! Talks to the daemon, and starts it when it isn't running.
 
-use crate::daemon;
+use crate::{daemon, service};
 use bobs_http::read_line;
 use bobs_proto::{PROTOCOL, Reply, Request, json};
 use bobs_store::{Paths, connect, make_dir};
@@ -46,6 +46,7 @@ impl Client {
     /// Connect, starting the daemon first if need be. A daemon from an older build is replaced if it's idle.
     pub fn start(paths: Paths) -> Result<Self, String> {
         let client = Client { paths };
+        let mut again = false;
         if let Some(found) = client.status()? {
             if found.build == daemon::build() {
                 return Ok(client);
@@ -60,6 +61,7 @@ impl Client {
                 return Ok(client);
             }
             client.ask(&Request::Shutdown)?;
+            again = true;
         }
         let log = client.paths.daemon_log();
         let spawn = || {
@@ -75,7 +77,9 @@ impl Client {
                 .stderr(out)
                 .spawn()
         };
-        spawn().map_err(|e| format!("couldn't start the daemon: {e}"))?;
+        if !service::start(again) {
+            spawn().map_err(|e| format!("couldn't start the daemon: {e}"))?;
+        }
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
             if client.status()?.is_some() {

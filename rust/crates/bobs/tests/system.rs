@@ -683,3 +683,105 @@ fn nothing_is_left_of_an_agent_after_the_daemon_was_killed() {
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(ticks(), after);
 }
+
+/// Run a command and type this.
+fn typed(mut command: Command, input: &str) -> String {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let done = child.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    String::from_utf8(done.stdout).unwrap()
+}
+
+#[test]
+fn the_python_versions_things_come_over_once_you_say_so() {
+    let f = Fixture::with(|about, _, to| say(to, if about.contains("name is Sam. Likes tea.") { "hello Sam" } else { "who?" }));
+    let old = f.top.join("old");
+    let put = |path: &str, text: &str| {
+        fs::create_dir_all(old.join(path).parent().unwrap()).unwrap();
+        fs::write(old.join(path), text).unwrap();
+    };
+    let server = format!(r#"{{"harness": "openai_api", "url": "http://{}/v1", "model": "pretend"}}"#, f._server.address());
+    put("cards/qwen.json", r#"{"harness": "claude_code", "settings": "~/x.json", "roles": ["lead", "reviewer"], "priority": 7}"#);
+    put("cards/bob.json", &server);
+    put("cards/zed.json", r#"{"harness": "claude_code", "settings": "~/x.json"}"#);
+    put("cards/agy.json", r#"{"harness": "antigravity"}"#);
+    put("config.json", r#"{"owner": "Sam", "about_owner": "Likes tea."}"#);
+    put(
+        "data/lessons/LESSONS.md",
+        "- L1 [all] {any} (seen 1x, last 2026-12-24) First.\n- L2 [all] {any} (seen 1x, last 2026-12-24) Second one.\n",
+    );
+    put("data/chat/qwen.md", "hi");
+    put("data/jobs/j1/job.json", r#"{"title": "T", "asked": "do it", "steps": [{"title": "S", "card": "qwen", "report": "did it"}]}"#);
+    put("data/jobs/j1/work/a.txt", "a");
+    put("data/jobs/j1/work/tmp/b.txt", "b");
+    std::os::unix::fs::symlink("/etc/passwd", old.join("data/jobs/j1/work/link")).unwrap();
+    let import = |input: &str| typed(f.command(&["import", old.to_str().unwrap()]), input);
+
+    // Without an answer, nothing comes over.
+    import("");
+    assert!(!f.ok(&["cards"]).contains("bob") && f.ok(&["memory"]).is_empty() && f.ok(&["about"]).contains("nothing yet"));
+    // Card, about you, roles, first lesson no and second yes, history.
+    let shown = import("y\ny\ny\nn\ny\ny\n");
+    for want in ["qwen: you have a card", "zed: not brought over", "agy: not brought over", "1 taken over", "3 files copied"] {
+        assert!(shown.contains(want), "{want}: {shown}");
+    }
+    assert!(f.ok(&["cards"]).contains("bob  pretend"));
+    assert!(f.ok(&["roles"]).contains("qwen  lead, reviewer  priority 7"), "{}", f.ok(&["roles"]));
+    let memory = f.ok(&["memory"]);
+    assert!(memory.contains("Second one.") && !memory.contains("First."));
+    let kept = f.top.join("home/data/from-python");
+    assert!(fs::read_to_string(kept.join("jobs/j1/report.md")).unwrap().contains("## S (qwen)\n\ndid it"));
+    assert!(kept.join("chats/qwen.md").exists() && kept.join("jobs/j1/files/a.txt").exists());
+    assert!(!kept.join("jobs/j1/files/tmp").exists() && !kept.join("jobs/j1/files/link").exists());
+    assert!(f.ok(&["send", "qwen", "who am I?"]).contains("hello Sam"));
+    // The second time, only what wasn't taken is asked about.
+    assert!(!import("").contains("Copy them?"));
+
+    f.ok(&["about", "--clear"]);
+    assert!(f.ok(&["send", "qwen", "who am I?"]).contains("who?"));
+    fs::remove_dir_all(f.top.join("shop")).unwrap();
+    let mut doctor = f.command(&["doctor"]);
+    let done = doctor.current_dir(&f.top).output().unwrap();
+    assert!(!done.status.success() && String::from_utf8(done.stdout).unwrap().contains("project shop: "));
+    fs::create_dir_all(f.top.join("shop")).unwrap(); // commands run there, also the one that cleans up
+}
+
+#[test]
+fn the_service_starts_the_daemon_and_leaves_other_copies_alone() {
+    // A pretend systemctl, which starts what the service says.
+    let top = std::env::temp_dir().join(format!("bobs-service-{}", std::process::id()));
+    fs::create_dir_all(top.join("bin")).unwrap();
+    let script = "#!/bin/sh\necho \"$*\" >> \"$HOME/calls\"\ncase \"$2\" in start|restart)\n\
+        run=$(sed -n 's/^ExecStart=\"\\(.*\\)\" daemon$/\\1/p' \"$HOME/.config/systemd/user/bobs.service\")\n\
+        \"$run\" daemon > /dev/null 2>&1 &\nesac\n";
+    fs::write(top.join("bin/systemctl"), script).unwrap();
+    fs::set_permissions(top.join("bin/systemctl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let bobs = |arguments: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bobs"));
+        c.args(arguments).env("HOME", &top).env("PATH", format!("{}:/usr/bin:/bin", top.join("bin").display()));
+        for name in ["BOBS_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            c.env_remove(name);
+        }
+        let done = c.output().unwrap();
+        (done.status.success(), String::from_utf8(done.stdout).unwrap() + &String::from_utf8(done.stderr).unwrap())
+    };
+    let calls = || fs::read_to_string(top.join("calls")).unwrap_or_default();
+    assert!(bobs(&["status"]).1.contains("isn't running") && bobs(&["service"]).1.starts_with("off"));
+    assert!(bobs(&["service", "on"]).0);
+    assert!(bobs(&["service"]).1.starts_with("on") && bobs(&["status"]).1.contains("nothing is working"));
+    assert_eq!(calls(), "--user daemon-reload\n--user enable bobs.service\n--user start bobs.service\n");
+    // From now on, whatever needs the daemon starts it this way.
+    assert!(bobs(&["shutdown"]).0 && bobs(&["projects"]).0);
+    assert!(calls().ends_with("start bobs.service\n--user start bobs.service\n"), "{}", calls());
+    assert!(bobs(&["service", "off"]).0 && bobs(&["status"]).1.contains("nothing is working"));
+    assert!(bobs(&["shutdown"]).0);
+    let file = top.join(".config/systemd/user/bobs.service");
+    assert!(!file.exists());
+    fs::write(&file, "[Service]\nExecStart=\"/other/bobs\" daemon\n").unwrap();
+    assert!(bobs(&["service", "on"]).1.contains("/other/bobs") && !bobs(&["service", "off"]).0);
+    assert!(fs::read_to_string(&file).unwrap().contains("/other/bobs"));
+    // Approved skills are locked.
+    Command::new("chmod").args(["-R", "u+w"]).arg(&top).status().unwrap();
+    fs::remove_dir_all(&top).unwrap();
+}

@@ -1,5 +1,7 @@
 # Decisions, and what might change
 
+> For the Python version. What the Rust version can't do yet is in [its README](../rust/README.md#not-there-yet).
+
 **Tailscale for now, NetBird if this becomes a business.** Tailscale's free plan is for non-commercial use. If any of this is used for paid work between people, move to [NetBird](https://netbird.io) (open source, and you can host all of it) or a paid Tailscale plan. Nothing in the code depends on Tailscale except `address()` in `core/door.py`, which looks up this computer's name. An invite works with any address: `agents invite sam --address my-pc.example`.
 
 With NetBird everyone joins one network instead of sharing single machines, so its access rules must allow only the model's port between people.
