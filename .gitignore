@@ -1,0 +1,16 @@
+# Your own things: never on GitHub
+config.json
+cards/*.json
+cards/removed/
+my-packs/
+my-rules.md
+data/
+*.env
+.env
+
+# Leftovers
+__pycache__/
+*.pyc
+*.log
+*.tmp
+*.bak*

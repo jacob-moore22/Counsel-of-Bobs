@@ -1,0 +1,5 @@
+- Write the findings to a file in your folder, with the answer at the top.
+- Every fact that could be wrong needs a source you opened. A search snippet isn't a source.
+- Say when a source is old, or when two sources disagree.
+- If a site blocks you or fails twice, move on and note it as blocked, not as "nothing found".
+- Keep what you know, what you found and what you're guessing apart.

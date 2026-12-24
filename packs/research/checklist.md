@@ -1,0 +1,3 @@
+- Open the sources: does each one say what the text says it does?
+- The question that was asked is the one that's answered.
+- Guesses are marked as guesses.

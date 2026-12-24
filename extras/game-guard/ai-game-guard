@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# ai-game-guard
+# Keeps LM Studio's server running in the background so the agents can use
+# it, closes LM Studio the moment a game starts (frees the GPU), and brings it
+# back a minute after you stop playing.
+#
+# Turn it off:      systemctl --user disable --now ai-game-guard
+# See what it did:  journalctl --user -u ai-game-guard
+
+# Games to watch for (matched against running programs). Add more with |
+#   SteamLaunch = anything started from Steam
+#   spring      = Beyond All Reason's game engine
+GAME_PATTERN='SteamLaunch|(^|/)spring( |$)'
+
+APP_ID=ai.lmstudio.lm-studio
+HEADLESS_FLAG="__HEADLESS_FLAG__"   # filled in by install.sh
+SERVER_URL=http://127.0.0.1:1234/v1/models
+WAIT_AFTER_GAME=60   # seconds with no game before LM Studio comes back
+TICK=5
+
+game_running()     { pgrep -f -- "$GAME_PATTERN" >/dev/null; }
+lmstudio_running() { flatpak ps --columns=application 2>/dev/null | grep -qx "$APP_ID"; }
+server_up()        { curl -s -m 3 -o /dev/null "$SERVER_URL"; }
+lms()              { flatpak run --command=bash "$APP_ID" -c '"$HOME/.lmstudio/bin/lms" "$@"' lms "$@"; }
+
+start_lmstudio() {
+  echo "Starting LM Studio in the background."
+  setsid flatpak run "$APP_ID" $HEADLESS_FLAG >/dev/null 2>&1 </dev/null &
+}
+
+gaming=0
+quiet=$WAIT_AFTER_GAME   # no wait at login
+last_check=-999
+
+while true; do
+  if game_running; then
+    quiet=0
+    if [ "$gaming" = 0 ]; then
+      gaming=1
+      if lmstudio_running; then
+        echo "Game started: closing LM Studio to free the GPU."
+        flatpak kill "$APP_ID"
+      fi
+    fi
+  else
+    gaming=0
+    if [ "$quiet" -lt "$WAIT_AFTER_GAME" ]; then
+      quiet=$((quiet + TICK))
+    elif [ $((SECONDS - last_check)) -ge 30 ]; then
+      last_check=$SECONDS
+      if ! lmstudio_running; then
+        start_lmstudio
+      elif ! server_up; then
+        echo "LM Studio is open but its server is off: turning it on."
+        lms server start >/dev/null 2>&1 || echo "Couldn't turn the server on."
+      fi
+    fi
+  fi
+  sleep "$TICK"
+done

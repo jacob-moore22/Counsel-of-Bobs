@@ -1,0 +1,13 @@
+[Unit]
+Description=Keep LM Studio running for the agents, but close it while gaming
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/ai-game-guard
+Restart=on-failure
+RestartSec=10
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

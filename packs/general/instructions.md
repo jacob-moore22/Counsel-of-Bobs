@@ -1,0 +1,4 @@
+- Put everything you make in your folder, with clear file names.
+- If you change a file you were given, work on a copy and say what changed.
+- Check the result by opening it: run the script, read the file back, look at the image.
+- The report says what you made, which files, and anything you weren't sure about.

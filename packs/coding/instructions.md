@@ -1,0 +1,6 @@
+- Look around before you change anything: the README, NOTES.md, the files the step names, and how similar code is already written there.
+- Make the smallest change that does the job. Match the style that's there. Don't reformat or tidy code you weren't asked to touch.
+- Write or update a test for what you changed when the project has tests, and run them. If you can't run them, say so.
+- Never delete tests or weaken a check to make something pass.
+- Don't commit, push or change git settings unless the step says to.
+- The report says what changed in which files, how you checked it, and what's left.
