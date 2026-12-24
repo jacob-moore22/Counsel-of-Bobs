@@ -218,7 +218,7 @@ fn system(stats: &Stats, room: usize) -> Vec<String> {
 
 fn projects(app: &App, s: &mut Screen) {
     let all = &app.overview.projects;
-    let rows = all.len() + 2;
+    let rows = app.project_rows();
     let (first, fits) = project_window(app.row, rows, s.height);
     for i in (first..rows).take(fits) {
         let (y, on) = (LIST_TOP + (i - first) * LIST_ROW, i == app.row);
@@ -232,7 +232,10 @@ fn projects(app: &App, s: &mut Screen) {
             let ago = if p.last == 0 { "new".into() } else { format!("{} ago", duration(app.now.saturating_sub(p.last))) };
             s.put(x + 2, y, s.width, &ago, Style::DIM);
             p.project.folder.as_str()
-        } else if i == all.len() {
+        } else if let Some(folder) = app.offer().filter(|_| i == all.len()) {
+            s.put(x, y, s.width, "+ Use this folder", strong);
+            folder
+        } else if i + 2 == rows {
             s.put(x, y, s.width, "+ Open an existing folder", strong);
             "Choose a folder you already have. Nothing in it changes until you ask an agent for something."
         } else {

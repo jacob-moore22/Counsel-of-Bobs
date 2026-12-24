@@ -11,7 +11,7 @@ mod prompt;
 mod signal;
 mod work;
 
-pub use board::{Board, Sent};
+pub use board::{Board, Sent, can_be_project};
 pub use discover::{PORTS, discover};
 pub use place::Watching;
 pub use signal::Signal;

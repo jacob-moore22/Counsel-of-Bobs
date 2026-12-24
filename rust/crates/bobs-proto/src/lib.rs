@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 /// Goes up when a client and a daemon can no longer understand each other. `Status` with its `protocol`, `build` and
 /// `running`, and `Shutdown`, have to stay as they are, because that's how a new version replaces an old one.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// The chat with all cards of a project at once. No card can have this name.
 pub const EVERYONE: &str = "everyone";
@@ -136,7 +136,10 @@ pub struct Project {
     /// What each card does here. [`Project::seat`] knows what holds for a card that isn't listed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seats: BTreeMap<String, Seat>,
-    /// Skills that agents aren't told about here. New ones are on.
+    /// Skills that agents are told about here: only the ones you chose. [`Project::uses`] also knows about new ones.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// Skills that you switched off here. It matters for one that was made here and waits for you, which is on otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills_off: Vec<String>,
 }

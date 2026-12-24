@@ -174,7 +174,8 @@ impl Import {
                 continue;
             }
             if yes(&format!("\nProject {name} in {}. Add it?", printable(folder))) {
-                let project = Project { name, folder: folder.into(), off: vec![], seats: Default::default(), skills_off: vec![] };
+                let project =
+                    Project { name, folder: folder.into(), off: vec![], seats: Default::default(), skills: vec![], skills_off: vec![] };
                 self.tell(&Request::AddProject { project, create: false });
             }
         }

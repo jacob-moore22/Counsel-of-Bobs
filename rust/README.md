@@ -47,9 +47,9 @@ On Ubuntu, the sandbox may not start, because Ubuntu limits what bubblewrap need
 bobs
 ```
 
-1. Choose **Open an existing folder** and find your project, or **Make a new folder**. A project you have in git is best, because then you can undo anything.
+1. Start it in your project's folder and press Enter on **Use this folder**. Or choose **Open an existing folder** and find your project, or **Make a new folder**. A project you have in git is best, because then you can undo anything.
 2. The board shows the agents and models it found on this computer. Press Enter on each one you want, then Esc. For another server, choose the last row and type or paste its address.
-3. Choose which skills the agents should use in this project, then Esc. All are on at first.
+3. Choose which skills the agents should use in this project, then Esc. None are on at first.
 4. Pick a card with the arrow keys, press Enter and write to it. `p` shows live what everyone is doing.
 
 The first card you add is the lead. `q` closes the board and the work goes on; `bobs shutdown` stops everything.

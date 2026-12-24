@@ -20,6 +20,7 @@ fn overview() -> Overview {
             folder: format!("/code/{name}"),
             off: vec!["codex".into()],
             seats: Default::default(),
+            skills: Vec::new(),
             skills_off: Vec::new(),
         },
         running: Vec::new(),
@@ -40,7 +41,7 @@ fn overview() -> Overview {
 }
 
 fn app(width: usize, height: usize) -> App {
-    let mut app = App::new(width, height, None);
+    let mut app = App::new(width, height, None, None);
     app.now = NOW;
     app.on(Msg::Overview(overview()));
     app
@@ -397,7 +398,7 @@ fn every_size_works() {
             shown(&mut app);
         }
     }
-    let mut app = App::new(100, 30, None);
+    let mut app = App::new(100, 30, None, None);
     assert!(shown(&mut app).contains("No projects yet"));
 }
 
@@ -458,6 +459,33 @@ fn a_waiting_skill_is_read_before_it_is_shared() {
 }
 
 #[test]
+fn the_folder_bobs_was_started_in_is_offered_first() {
+    let start = |folder: &str| {
+        let mut app = App::new(120, 30, None, Some(folder.into()));
+        app.on(Msg::Overview(overview()));
+        app
+    };
+    let mut app = start("/code/My Site");
+    let text = shown(&mut app);
+    assert!(text.contains("▶ + Use this folder") && text.contains("/code/My Site") && text.contains("+ Make a new folder"), "{text}");
+    let todo = keys(&mut app, "\n");
+    let [Do::Ask(Request::AddProject { project, create: false }, _)] = &todo[..] else { panic!("{todo:?}") };
+    assert!(project.name == "my-site" && project.folder == "/code/My Site" && project.skills.is_empty(), "{project:?}");
+    // The other rows still do what they say, and a later overview doesn't move the cursor.
+    app.on(Msg::Key(Key::Down));
+    app.on(Msg::Overview(overview()));
+    assert!(shown(&mut app).contains("▶ + Open an existing folder"));
+    app.on(Msg::Key(Key::Down));
+    keys(&mut app, "\n");
+    assert!(app.prompt.is_some_and(|p| matches!(p.what, crate::app::Typing::NewProject)));
+    // Not for one that's a project already, is inside one, or holds one.
+    for folder in ["/code/shop", "/code/shop/src", "/code"] {
+        let mut app = start(folder);
+        assert!(app.row == 0 && !shown(&mut app).contains("Use this folder"), "{folder}");
+    }
+}
+
+#[test]
 fn a_new_project_asks_for_agents_and_then_for_skills() {
     let mut app = app(120, 24);
     let mut all = Overview { skills: vec![skill("coding", None), skill("research", None)], ..overview() };
@@ -466,14 +494,15 @@ fn a_new_project_asks_for_agents_and_then_for_skills() {
     assert!(shown(&mut app).contains("Who works in this project?"));
     app.on(Msg::Key(Key::Esc));
     let text = shown(&mut app);
-    assert!(text.contains("Which skills should agents use in shop?") && text.contains("▶ [✓] coding"), "{text}");
+    assert!(text.contains("Which skills should agents use in shop?") && text.contains("▶ [ ] coding"), "{text}");
     let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<_>>();
     let is = |done: Vec<Do>, want: &[&str], turn: bool| matches!(&done[..], [Do::Ask(Request::SwitchSkills { project, names: n, on }, _)] if project == "shop" && *n == names(want) && *on == turn);
-    assert!(is(keys(&mut app, " "), &["coding"], false));
-    all.projects[0].project.skills_off = names(&["coding"]);
+    assert!(is(keys(&mut app, " "), &["coding"], true));
+    all.projects[0].project.skills = names(&["coding"]);
     app.on(Msg::Overview(all));
-    assert!(shown(&mut app).contains("[ ] coding"));
-    assert!(is(keys(&mut app, " "), &["coding"], true) && is(keys(&mut app, "a"), &["coding", "research"], true));
+    let text = shown(&mut app);
+    assert!(text.contains("[✓] coding") && text.contains("[ ] research"), "{text}");
+    assert!(is(keys(&mut app, " "), &["coding"], false) && is(keys(&mut app, "a"), &["coding", "research"], true));
     // It asks only once.
     app.on(Msg::Key(Key::Esc));
     keys(&mut app, "a");

@@ -119,7 +119,7 @@ fn serve(board: &Board, stream: &UnixStream) -> io::Result<bool> {
             Request::Skill { id } => skills.view(&id).map(|(skill, files)| Reply::Skill { skill, files }),
             Request::OfferSkills { place } => skills.offers(place.as_deref()).map(|offers| Reply::SkillOffers { offers }),
             Request::AddSkill { path } => changed(skills.propose(Path::new(&path), "you", None).map(|id| Reply::SkillAdded { id })),
-            Request::ApproveSkill { id, version } => changed(skills.approve(&id, version).map(|_| Reply::Ok)),
+            Request::ApproveSkill { id, version } => ok(board.approve_skill(&id, version)),
             Request::RejectSkill { id } => changed(ok(skills.reject(&id))),
             Request::RemoveSkill { name } => ok(board.remove_skill(&name)),
             Request::SwitchSkills { project, names, on } => ok(board.switch_skills(&project, &names, on)),

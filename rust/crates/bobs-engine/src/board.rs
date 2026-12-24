@@ -6,14 +6,14 @@ use bobs_memory::Memory;
 use bobs_models::OpenAiServer;
 use bobs_proto::{
     Card, CardKind, CardState, EVERYONE, EndState, Event, Job, JobId, JobState, MemoryChange, MemoryEntry, Offered, Overview, Project,
-    Role, RunId, Running, Seat, Started, StepKind, Stop, What, valid_name,
+    Role, RunId, Running, Seat, Started, StepKind, Stop, What, json, valid_name,
 };
 use bobs_skills::Library;
 use bobs_store::{Paths, make_dir, read_json, write_json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -78,14 +78,24 @@ impl Board {
         }
         let signal = Arc::new(Signal::default());
         let cards = read_json(&paths.cards())?.unwrap_or_default();
+        let skills = Library::open(&paths)?;
         let mut projects = BTreeMap::new();
-        for project in read_json::<Vec<Project>>(&paths.projects())?.unwrap_or_default() {
+        let mut older = false;
+        for stored in read_json::<Vec<json::Value>>(&paths.projects())?.unwrap_or_default() {
+            // Skills used to be on unless they were switched off. What a project used then stays on.
+            let before = stored.get("skills").is_none();
+            let mut project: Project = json::from_value(stored)?;
+            if before {
+                let on = skills.all().into_iter().filter(|s| s.waiting.is_none() && !project.skills_off.contains(&s.name));
+                project.skills = on.map(|s| s.name).collect();
+                older = true;
+            }
             if !valid_name(&project.name) {
                 return Err(io::Error::other(format!("{} has a project with a bad name", paths.projects().display())));
             }
             projects.insert(project.name.clone(), Arc::new(Place::open(project, &paths, signal.clone())?));
         }
-        let home = Home { skills: Library::open(&paths)?, paths, cards: Mutex::new(Vec::clone(&cards)), signal: signal.clone() };
+        let home = Home { skills, paths, cards: Mutex::new(Vec::clone(&cards)), signal: signal.clone() };
         let home = Arc::new(home);
         // What was going on when bobs was cut off goes on.
         for place in projects.values() {
@@ -94,7 +104,11 @@ impl Board {
                 jobs::drive(&home, place, &mut open, id);
             }
         }
-        Ok(Board { home, state: Mutex::new(State { cards, up: BTreeMap::new(), projects, closing: false }), signal })
+        let board = Board { home, state: Mutex::new(State { cards, up: BTreeMap::new(), projects, closing: false }), signal };
+        if older {
+            board.save_projects(&board.state(), None).map_err(io::Error::other)?;
+        }
+        Ok(board)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -176,20 +190,7 @@ impl Board {
         if create && !folder.exists() {
             fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         }
-        let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", project.folder))?;
-        if !folder.is_dir() {
-            return Err(format!("{} isn't a folder", folder.display()));
-        }
-        // Agents can change everything in a project, so it must not hold our own files or your whole home folder.
-        let ours = [&self.home.paths.config, &self.home.paths.data, &self.home.paths.run].into_iter().filter_map(|p| p.canonicalize().ok());
-        for p in ours {
-            if overlap(&p, &folder) {
-                return Err(format!("{} holds this program's own files, so it can't be a project", folder.display()));
-            }
-        }
-        if std::env::home_dir().and_then(|h| h.canonicalize().ok()).is_some_and(|h| h.starts_with(&folder)) {
-            return Err("your whole home folder can't be a project; choose a folder inside it".into());
-        }
+        let folder = can_be_project(&self.home.paths, folder)?;
         project.folder = folder.to_str().ok_or("the folder's name isn't valid text")?.to_string();
         for other in state.projects.values() {
             let other = &other.lock().project;
@@ -287,12 +288,23 @@ impl Board {
         let state = self.state();
         {
             let place = state.place(project)?;
-            let off = &mut place.lock().project.skills_off;
-            off.retain(|s| !names.contains(s));
-            if !on {
-                off.extend_from_slice(names);
-                off.sort();
-                off.dedup();
+            let project = &mut place.lock().project;
+            names.iter().for_each(|name| project.switch_skill(name, on));
+        }
+        self.save_projects(&state, None)
+    }
+
+    /// Share a skill that waits. It's on where it was made, if it was used there, and off everywhere else.
+    pub fn approve_skill(&self, id: &str, version: u64) -> Result<(), String> {
+        let made = self.home.skills.all().into_iter().find(|s| s.waiting.as_deref() == Some(id));
+        self.home.skills.approve(id, version)?;
+        let state = self.state();
+        if let Some(skill) = made
+            && let Some(place) = skill.project.and_then(|p| state.projects.get(&p))
+        {
+            let project = &mut place.lock().project;
+            if project.uses(&skill.name, true) {
+                project.switch_skill(&skill.name, true);
             }
         }
         self.save_projects(&state, None)
@@ -302,7 +314,7 @@ impl Board {
         self.home.skills.remove(name)?;
         let state = self.state();
         // A later skill with the same name starts afresh.
-        state.projects.values().for_each(|p| p.lock().project.skills_off.retain(|s| s != name));
+        state.projects.values().for_each(|p| p.lock().project.forget_skill(name));
         self.save_projects(&state, None)
     }
 
@@ -547,8 +559,8 @@ pub fn start(
     let by = message.helps.as_ref().map(|(lead, ..)| lead.clone()).or(from);
     let asked = What::Asked { text: message.text.into(), repeat: message.repeat, by };
     let all = home.skills.usable(&open.project.name);
-    let off = &open.project.skills_off;
-    let usable: Vec<_> = all.iter().filter(|u| !off.contains(&u.name)).cloned().collect();
+    let made_here = |path: &Path| !path.starts_with(home.skills.approved());
+    let usable: Vec<_> = all.iter().filter(|u| open.project.uses(&u.name, made_here(&u.path))).cloned().collect();
     // You can name one that's switched off. The lead can't.
     let named = prompt::named(message.text, if message.helps.is_none() { &all } else { &usable });
     if let Some(active) = open.busy(&card.name, everyone).filter(|_| message.part.is_none()) {
@@ -591,7 +603,7 @@ pub fn start(
         skills: Some(home.skills.approved()),
         new_skills,
     };
-    let skills = all.into_iter().map(|u| u.path).filter(|p| !p.starts_with(home.skills.approved())).collect();
+    let skills = all.into_iter().map(|u| u.path).filter(|p| made_here(p)).collect();
     let helpers = team.iter().filter(|m| lead && m.card.name != card.name).cloned().collect();
     let (name, stop) = (card.name.clone(), Stop::new());
     open.running.push(Active {
@@ -631,6 +643,24 @@ pub fn start(
         return Err(format!("it couldn't start: {e}"));
     }
     Ok(Started { card: name, run, joined: false })
+}
+
+/// Agents can change everything in a project, so it must not hold our own files or your whole home folder.
+/// Returns the folder's real path.
+pub fn can_be_project(paths: &Paths, folder: &Path) -> Result<PathBuf, String> {
+    let folder = folder.canonicalize().map_err(|e| format!("{}: {e}", folder.display()))?;
+    if !folder.is_dir() {
+        return Err(format!("{} isn't a folder", folder.display()));
+    }
+    for p in [&paths.config, &paths.data, &paths.run].into_iter().filter_map(|p| p.canonicalize().ok()) {
+        if overlap(&p, &folder) {
+            return Err(format!("{} holds this program's own files, so it can't be a project", folder.display()));
+        }
+    }
+    if std::env::home_dir().and_then(|h| h.canonicalize().ok()).is_some_and(|h| h.starts_with(&folder)) {
+        return Err("your whole home folder can't be a project; choose a folder inside it".into());
+    }
+    Ok(folder)
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {

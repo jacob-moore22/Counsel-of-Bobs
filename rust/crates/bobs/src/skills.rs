@@ -15,12 +15,13 @@ pub fn list(paths: Paths) -> Result<(), String> {
     let all = overview(&client)?;
     let project = here(&all.projects).and_then(|name| all.projects.into_iter().find(|p| p.project.name == name)).map(|p| p.project);
     for s in all.skills {
-        let off = project.as_ref().filter(|p| p.skills_off.contains(&s.name)).map_or(String::new(), |p| format!("  (off in {})", p.name));
+        let on = project.as_ref().filter(|p| p.uses(&s.name, s.waiting.is_some() && s.project.as_ref() == Some(&p.name)));
+        let on = on.map_or(String::new(), |p| format!("  (on in {})", p.name));
         let state = match &s.waiting {
             None => String::new(),
             Some(_) => format!("  (waits for you, from {}{})", s.from, if s.changes { ", changes the shared one" } else { "" }),
         };
-        println!("{}{state}{off}\n    {}", s.name, one_line(&s.description));
+        println!("{}{state}{on}\n    {}", s.name, one_line(&s.description));
     }
     println!("\nThey're in {}. `bobs skill show NAME` shows one.", folder(&client, None)?);
     Ok(())
@@ -44,7 +45,7 @@ pub fn run(paths: Paths, arguments: &[String]) -> Result<(), String> {
             if !io::stdin().is_terminal() {
                 return Err("only you can approve a skill, so run this in a terminal yourself, or press s on the board".into());
             }
-            print!("\nShare {} with the agents in all your projects? [y/N] ", skill.name);
+            print!("\nShare {} with all your projects? [y/N] ", skill.name);
             let _ = io::stdout().flush();
             let mut answer = String::new();
             io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
@@ -52,7 +53,7 @@ pub fn run(paths: Paths, arguments: &[String]) -> Result<(), String> {
                 return Err("not approved; it still waits".into());
             }
             client.ask(&Request::ApproveSkill { id, version: skill.version })?;
-            println!("shared {}", skill.name);
+            println!("shared {0}. In a project's folder, `bobs skill on {0}` has its agents use it", skill.name);
         }
         ("reject", [name]) => {
             client.ask(&Request::RejectSkill { id: find(&client, name, true)? })?;

@@ -17,7 +17,7 @@ bobs - AI agents that work on your projects
   bobs [PROJECT]                     open the board (in a project's folder: that project)
 
   bobs project add FOLDER [NAME]     add a project
-       [--skills A,B]                only these skills are on in it; none switches all off
+       [--skills A,B]                skills to use in it; none are on otherwise
   bobs project remove NAME           forget it; its files and history stay
   bobs projects                      list them
   bobs card add claude [NAME]        add Claude Code, on your own plan
@@ -48,7 +48,7 @@ bobs - AI agents that work on your projects
   bobs skill approve NAME            read one that waits, and share it with all projects
   bobs skill reject NAME             throw one away that waits
   bobs skill remove NAME             take one away from all agents
-  bobs skill on|off NAME...          use skills in a project or not; all are on at first
+  bobs skill on|off NAME...          use skills in a project or not; none are on at first
        [--project P]
   bobs skill folder [PATH]           where they are, or keep them somewhere else
 
@@ -128,6 +128,7 @@ pub fn run(arguments: &[String]) -> Done {
             None => println!("it isn't running"),
         },
         (project, None) => {
+            let own = paths.clone();
             let client = Client::start(paths)?;
             let known = overview(&client)?.projects;
             let open = if project.is_empty() {
@@ -137,7 +138,10 @@ pub fn run(arguments: &[String]) -> Done {
             } else {
                 return Err(format!("no such command or project: {project}. Try `bobs help`"));
             };
-            bobs_tui::run(Arc::new(client), open)?;
+            // Something to start with, if you're in a folder that could be a project.
+            let folder = std::env::current_dir().ok().and_then(|d| bobs_engine::can_be_project(&own, &d).ok());
+            let folder = folder.and_then(|f| f.into_os_string().into_string().ok());
+            bobs_tui::run(Arc::new(client), open, folder)?;
         }
         _ => return Err(format!("no such command: {}. Try `bobs help`", arguments.join(" "))),
     }
@@ -272,6 +276,7 @@ fn add_project(paths: Paths, arguments: &[String]) -> Result<(), String> {
         folder: folder.to_str().ok_or("the folder's name isn't valid text")?.into(),
         off: Vec::new(),
         seats: Default::default(),
+        skills: Vec::new(),
         skills_off: Vec::new(),
     };
     let client = Client::start(paths)?;
@@ -281,7 +286,7 @@ fn add_project(paths: Paths, arguments: &[String]) -> Result<(), String> {
         if let Some(name) = wanted.iter().find(|w| !all.iter().any(|s| s == *w)) {
             return Err(format!("there's no shared skill {name}"));
         }
-        project.skills_off = all.into_iter().filter(|s| !wanted.contains(&s.as_str())).collect();
+        project.skills = all.into_iter().filter(|s| wanted.contains(&s.as_str())).collect();
     }
     client.ask(&Request::AddProject { project: project.clone(), create: false })?;
     println!("added {}", project.name);

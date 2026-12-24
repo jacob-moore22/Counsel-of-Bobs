@@ -487,20 +487,33 @@ fn a_skill_made_in_one_project_reaches_the_others_once_approved() {
     let approve = |version: u64| ask(&f, &json!({"do": "approve_skill", "id": "in.shop.tables", "version": version}));
     assert!(approve(version ^ 1)["message"].as_str().unwrap().contains("changed since"));
     assert_eq!(approve(version)["message"], Value::Null);
-    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("tables is there"));
+    // It stays on where it was made. Elsewhere it's up to the owner, who can name it without switching it on.
+    assert!(f.ok(&["send", "--fresh", "qwen", "list"]).contains("tables is there"));
+    assert!(f.ok(&["skills"]).contains("tables  (on in shop)"));
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
     assert!(f.ok(&["send", "--project", "blog", "qwen", "use /tables"]).contains("locked"));
     assert!(f.top.join("home/skills/tables/SKILL.md").exists());
 
-    // Switched off, agents don't hear of it, but the owner can still name it.
-    f.ok(&["skill", "off", "tables", "--project", "blog"]);
-    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
-    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "use /tables"]).contains("locked"));
     f.ok(&["skill", "on", "tables", "--project", "blog"]);
     assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("tables is there"));
+    f.ok(&["skill", "off", "tables", "--project", "blog"]);
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("no tables"));
     fs::create_dir(f.top.join("wiki")).unwrap();
     assert!(f.fails(&["project", "add", "../wiki", "--skills", "nothing"]).contains("no shared skill nothing"));
-    f.ok(&["project", "add", "../wiki", "--skills", "none"]);
-    assert!(f.ok(&["send", "--project", "wiki", "qwen", "list"]).contains("no tables"));
+    f.ok(&["project", "add", "../wiki", "--skills", "tables"]);
+    assert!(f.ok(&["send", "--project", "wiki", "qwen", "list"]).contains("tables is there"));
+
+    // Projects from when skills were on by default keep what they used.
+    f.ok(&["shutdown"]);
+    let file = f.top.join("home/config/projects.json");
+    let mut stored: Value = json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    for p in stored.as_array_mut().unwrap() {
+        p.as_object_mut().unwrap().remove("skills");
+        p["skills_off"] = if p["name"] == "wiki" { json!(["tables"]) } else { json!([]) };
+    }
+    fs::write(&file, stored.to_string()).unwrap();
+    assert!(f.ok(&["send", "--project", "blog", "--fresh", "qwen", "list"]).contains("tables is there"));
+    assert!(f.ok(&["send", "--project", "wiki", "--fresh", "qwen", "list"]).contains("no tables"));
 
     let shown = f.ok(&["send", "qwen", "make a bad one"]);
     assert!(shown.contains("qwen made the skill tables"), "{shown}");

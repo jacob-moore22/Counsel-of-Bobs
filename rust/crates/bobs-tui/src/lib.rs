@@ -36,11 +36,12 @@ pub trait Daemon: Send + Sync + 'static {
 }
 
 /// Show the board until the owner quits. The work goes on without it.
-pub fn run(daemon: Arc<dyn Daemon>, project: Option<String>) -> Result<(), String> {
+/// `folder` is offered for a new project.
+pub fn run(daemon: Arc<dyn Daemon>, project: Option<String>, folder: Option<String>) -> Result<(), String> {
     let mut terminal = term::Terminal::open().map_err(|e| format!("the board needs a terminal: {e}"))?;
     let (tell, messages) = channel();
     let (width, height) = terminal.size();
-    let mut app = App::new(width, height, project);
+    let mut app = App::new(width, height, project, folder);
     // Which project's events are wanted now. Threads for an earlier one see that it moved on, and end.
     let current = Arc::new(AtomicU64::new(0));
     let process = Arc::new(AtomicU32::new(0));

@@ -160,6 +160,8 @@ pub struct App {
     pub stats: Stats,
     /// The open project. Without one, the list shows.
     pub project: Option<String>,
+    /// Where bobs was started. [`App::offer`] knows if it can become a project.
+    folder: Option<String>,
     /// The highlighted project in the list.
     pub row: usize,
     /// The highlighted card, or [`EVERYONE`].
@@ -186,7 +188,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(width: usize, height: usize, project: Option<String>) -> Self {
+    pub fn new(width: usize, height: usize, project: Option<String>, folder: Option<String>) -> Self {
         App {
             width,
             height,
@@ -196,6 +198,7 @@ impl App {
             overview: Overview::default(),
             stats: Stats::default(),
             project,
+            folder,
             row: 0,
             selected: String::new(),
             model: Model::default(),
@@ -215,6 +218,18 @@ impl App {
             flash: None,
             opened: 0,
         }
+    }
+
+    /// The folder that bobs was started in, if it can become a project.
+    pub fn offer(&self) -> Option<&str> {
+        let folder = Path::new(self.folder.as_ref()?);
+        let taken = |p: &ProjectState| folder.starts_with(&p.project.folder) || Path::new(&p.project.folder).starts_with(folder);
+        if self.overview.projects.iter().any(taken) { None } else { self.folder.as_deref() }
+    }
+
+    /// How many rows the list of projects has: after the projects come the ways to add one.
+    pub fn project_rows(&self) -> usize {
+        self.overview.projects.len() + usize::from(self.offer().is_some()) + 2
     }
 
     pub fn start(&mut self) -> Vec<Do> {
@@ -309,7 +324,7 @@ impl App {
             self.selected = names.first().cloned().unwrap_or_default();
             self.scroll = Scroll::default();
         }
-        self.row = self.row.min(self.overview.projects.len() + 1);
+        self.row = self.row.min(self.project_rows() - 1);
     }
 
     fn select(&mut self, name: String) {
@@ -327,6 +342,9 @@ impl App {
             Msg::Overview(overview) => {
                 let first = self.up.replace(true).is_none();
                 self.overview = overview;
+                if first && self.project.is_none() && self.offer().is_some() {
+                    self.row = self.overview.projects.len();
+                }
                 self.select_something();
                 if let Some(picker) = &mut self.picker {
                     picker.busy = false;
@@ -553,7 +571,7 @@ impl App {
 
     fn list_key(&mut self, key: Key) -> Vec<Do> {
         let projects = self.overview.projects.len();
-        let last = projects + 1; // two more rows, to open a folder and to make one
+        let last = self.project_rows() - 1;
         let name = self.overview.projects.get(self.row).map(|p| p.project.name.clone());
         match key {
             Key::Char('q') => return vec![Do::Quit],
@@ -573,8 +591,12 @@ impl App {
             }
             Key::Enter | Key::Right => match name {
                 Some(name) => return self.open(name),
-                None if self.row == projects => self.browse(),
-                None => self.type_a(Typing::NewProject),
+                None if self.row == last => self.type_a(Typing::NewProject),
+                None if self.row + 1 == last => self.browse(),
+                None => {
+                    let folder = self.offer().unwrap_or_default().to_string();
+                    return self.add_project(folder, false);
+                }
             },
             Key::Char('s') => return self.show_skills(),
             Key::Char('n') => self.type_a(Typing::NewProject),
@@ -665,7 +687,8 @@ impl App {
         let name = name.trim_start_matches(|c: char| !c.is_ascii_lowercase());
         let name = if name.is_empty() { "project" } else { name };
         let name = free(name, |n| self.overview.projects.iter().any(|p| p.project.name == n));
-        let project = Project { name: name.clone(), folder, off: Vec::new(), seats: BTreeMap::new(), skills_off: Vec::new() };
+        let project =
+            Project { name: name.clone(), folder, off: Vec::new(), seats: BTreeMap::new(), skills: Vec::new(), skills_off: Vec::new() };
         vec![Do::Ask(Request::AddProject { project, create }, Purpose::Show(name))]
     }
 

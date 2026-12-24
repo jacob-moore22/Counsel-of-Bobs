@@ -60,6 +60,24 @@ impl Seat {
 }
 
 impl Project {
+    /// Whether agents hear about a skill here. `made_here`: an agent made it in this project, and it waits for the owner.
+    pub fn uses(&self, skill: &str, made_here: bool) -> bool {
+        let named = |list: &[String]| list.iter().any(|s| s == skill);
+        named(&self.skills) || made_here && !named(&self.skills_off)
+    }
+
+    pub fn switch_skill(&mut self, skill: &str, on: bool) {
+        self.forget_skill(skill);
+        let list = if on { &mut self.skills } else { &mut self.skills_off };
+        list.push(skill.into());
+        list.sort();
+    }
+
+    pub fn forget_skill(&mut self, skill: &str) {
+        self.skills.retain(|s| s != skill);
+        self.skills_off.retain(|s| s != skill);
+    }
+
     /// What a card does here. Until you say otherwise the first card leads and the others are workers, and your own
     /// models go before the plans that you pay for.
     pub fn seat(&self, card: &Card) -> Seat {
@@ -104,7 +122,14 @@ mod tests {
     fn there_is_never_more_than_one_lead() {
         let card = |name: &str, lead| Card { name: name.into(), lead, kind: CardKind::Codex(Subscription::default()) };
         let mut cards = vec![card("a", true), card("b", false), card("c", false)];
-        let mut p = Project { name: "p".into(), folder: "/p".into(), off: Vec::new(), seats: BTreeMap::new(), skills_off: Vec::new() };
+        let mut p = Project {
+            name: "p".into(),
+            folder: "/p".into(),
+            off: Vec::new(),
+            seats: BTreeMap::new(),
+            skills: Vec::new(),
+            skills_off: Vec::new(),
+        };
         let leads = |p: &Project, cards: &[Card]| -> Vec<String> {
             cards.iter().filter(|c| p.seat(c).has(Role::Lead)).map(|c| c.name.clone()).collect()
         };

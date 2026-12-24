@@ -60,7 +60,7 @@ pub fn skills(app: &mut App, s: &mut Screen) {
     };
     s.put(3, HEADER + 1, w, &title, Style::WHITE);
     let hint = if skills.starting {
-        "Space switches one on or off, a all of them. Esc when you're done. You can change this later with s."
+        "Agents only use those you choose. Space switches one on or off, a all of them. Esc when you're done. Change it later with s."
     } else {
         "Agents pick what fits. To have one used, write its name in a message, such as /research."
     };

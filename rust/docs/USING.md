@@ -4,7 +4,7 @@
 
 ## Projects
 
-A project is a folder that agents work in. `bobs` shows the list; `bobs` inside a project's folder opens that project.
+A project is a folder that agents work in. `bobs` shows the list; `bobs` inside a project's folder opens that project. In another folder, **Use this folder** is selected, so Enter makes that one a project. It isn't offered for your home folder or one that overlaps with a project.
 
 | Key | What it does |
 |---|---|
@@ -151,11 +151,11 @@ You can also edit the files yourself, or write one: any `.md` file with a name i
 
 A skill is a folder with a `SKILL.md`: instructions for one kind of work, and scripts if it needs them. It's the format that Claude Code and Codex use too. Five come with bobs: `coding`, `code-review`, `research`, `book` and `general`.
 
-**Using them.** Every agent gets the names and short descriptions, and opens the ones that fit. To have one used, name it in your message: `Use /research to compare these two`.
+**Using them.** Every agent gets the names and short descriptions of those that are on in its project, and opens the ones that fit. To have one used, name it in your message: `Use /research to compare these two`.
 
-**Per project.** When you start a project, you choose its skills right after its agents. Later, press `s` in the project. Space switches one on or off, `a` all of them. New skills are on. Agents aren't told about one that's off, but you can still name it.
+**Per project.** No skill is on until you choose it. When you start a project, you do that right after choosing its agents. Later, press `s` in the project. Space switches one on or off, `a` all of them. Agents aren't told about one that's off, but you can still name it. Projects from before this was so keep the skills they had.
 
-**New ones from agents.** Say "make a skill out of this". Agents may also make one by themselves if they worked out something that will help again. It works at once in the project where it was made. Under NEEDS YOU you see that it waits: press `s`, Enter to read all of it, then `y` to share it with all projects or `n` to throw it away. If it changes a skill you have, you see what's different.
+**New ones from agents.** Say "make a skill out of this". Agents may also make one by themselves if they worked out something that will help again. It works at once in the project where it was made. Under NEEDS YOU you see that it waits: press `s`, Enter to read all of it, then `y` to share it or `n` to throw it away. Once it's shared, you can switch it on in your other projects. If it changes a skill you have, you see what's different.
 
 **Adding them yourself.** At the end of the list: from what's installed for Claude Code or Codex, or from a folder or a git address, such as `https://github.com/WHO/REPO/tree/main/skills/NAME`. The originals stay as they are, and you read each one before it's shared. Some have a licence that doesn't let you pass on copies; bobs says so if it can tell. No licence at all doesn't mean you may.
 

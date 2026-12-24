@@ -41,7 +41,7 @@ impl App {
     pub fn skill_on(&self, skill: &SkillInfo) -> Option<bool> {
         let project = &self.state()?.project;
         let here = skill.waiting.is_none() || skill.project.as_ref() == Some(&project.name);
-        here.then(|| !project.skills_off.contains(&skill.name))
+        here.then(|| project.uses(&skill.name, skill.waiting.is_some()))
     }
 
     fn switch_skills(&mut self, skills: Vec<String>, on: bool, text: String) -> Vec<Do> {
@@ -184,7 +184,7 @@ impl App {
                 let version = open.skill.version;
                 self.close_skill();
                 return if *c == 'y' {
-                    let done = format!("{name} is shared with the agents in all your projects.");
+                    let done = format!("{name} is shared. Space switches it on in a project.");
                     vec![Do::Ask(Request::ApproveSkill { id, version }, Purpose::Tell(done))]
                 } else {
                     vec![Do::Ask(Request::RejectSkill { id }, Purpose::Tell(format!("Rejected {name}.")))]
